@@ -1,0 +1,59 @@
+# 抖音直播工作台
+
+macOS 本机运行。监测和录制由 DouyinLiveRecorder 执行，剪辑使用本地 ffmpeg-skill 和 whisper.cpp，投稿通过 social-auto-upload 的 DouYinVideo 组件和独立 Chrome 完成。三个依赖均在仓库外。没有云端任务、远程控制端口或定时发布。
+
+## 启动
+
+在项目目录执行以下命令，也可以双击「启动监控.command」。
+
+```bash
+python3 main.py
+```
+
+保留终端。锁屏可继续运行，机器进入睡眠、关机或断网会影响监测。按 Control+C 结束。先确认没有在录制。监控期间不要启动旧录制器。新入口有独占锁，另会检查从录制器目录启动的旧 Python 进程。
+
+终端延用原监控界面。录制中按主播统计，等待转码、剪辑中、待审核及失败按场次统计。查看输出位置和复核原因用 `./studio jobs`。修好配置后用 `./studio retry 任务ID` 重排失败任务。剪辑日志在 `~/Library/Application Support/DouyinLiveStudio/editor.log`。
+
+## 安装和本地配置
+
+这台 Mac 复用同级目录的现有安装。新机器需要 Chrome、Python 3.12 或 3.13、uv、Git、ffmpeg、Node.js、whisper-cli 和已安装的 ffmpeg-skill。先准备有中文支持的 Whisper 模型，建议选用识别效果更好的多语言模型。示例路径按实际调整，可以在本机 shell 配置中导出，切勿提交配置。
+
+```bash
+export STUDIO_MODEL="$HOME/Library/Application Support/DouyinLiveStudio/ggml-base.bin"
+export FFMPEG_SKILL="$HOME/.agents/skills/ffmpeg-skill/scripts"
+./setup.sh
+python3 -m unittest -v
+./studio browser-test
+```
+
+可选变量 RECORDER 和 SAU 指定现有项目根目录。默认查找 ../outputs/DouyinLiveRecorder 和 ../social-auto-upload，否则 setup.sh 将两个指定版本装入本机应用支持目录下的 vendor。依赖路径自定义时从同一终端运行。首次安装后在录制器的 config/URL_config.ini 每行填一个直播间地址，例 `https://live.douyin.com/直播间号`，用实际数字替换直播间号。已有主播和 config/config.ini 沿用。新安装默认原画、每 1800 秒分段、TS 转 MP4、保存到 ~/Downloads。已有配置可在录制器本地修改。集成运行时禁用转码后删除原文件，注意 TS 和 MP4 会同时占用磁盘。
+
+## 下播与剪辑
+
+- 录制器在内存中接入事件，源码不变。仅处理抖音明确直播状态 2 和结束状态 4。轮询失败、录制进程退出和切段没有结束事件。首次成功的结束轮询立即写入本场队列。网络或录制器本身的轮询间隔会影响发现时间。
+- 任务保存在本机工作台目录。独立低优先级进程检查本场文件，等待 MP4 出现、连续 15 秒大小和时间稳定且没有进程写入。异常退出后按场次与分段进度恢复，正在处理的分段会重新执行。单个 TS 转换失败会暂停本场，排查后再 retry。
+- 每个完整分段最多保留一条候选。离线中文转写和声音峰值结合提问、转折、情绪词、转写中的笑声寻找上下文。此方法不等同于语义审片，没有专用笑声分类器。不会跨文件拼接对白。短于 30 秒、明显时间漂移或缺少可靠线索时记录跳过原因。
+- 输出在 ~/Downloads/抖音直播/主播名/切片/。MP4 竖屏 1080×1920、30 fps，原声响度归一化，画幅不裁切。标题优先选对白，旁边有 ASS、六帧 PNG 和 JSON。所有自动结果都待复核，尤其留意人名、口音、多人对话和自动标题。文件重名会保护原文件。切片元数据仅在本地。
+- 复核后可改 ASS，使用 JSON 中的原片起止秒数重新导出到新文件。修订时同步修改 ASS 里的标题。文件内字幕已烧录，检查器可能提示缺少独立字幕轨。
+
+```bash
+./studio edit "/路径/原片.mp4" "/路径/切片/自定标题.mp4" --span 120 165
+./studio edit "/路径/原片.mp4" "/路径/切片/校对标题.mp4" --span 120 165 --ass "/路径/已校对.ass"
+```
+
+## 发布
+
+1. 双击「登录发布.command」或另开终端执行 `./studio browser`。只在这一步启动独立 Chrome。首次在官方网页扫码，后续复用本机 chrome 目录。不要关闭专用页或用它浏览其他内容。未启动时上传会直接停止。
+2. `./studio status` 只看连接。`./studio check` 会导航到投稿页检查登录，编辑草稿时不要执行。每次投稿先核对创作者首页显示的抖音号和作品列表；页面未显示抖音号或账号不符时停止。遇到本人验证在原页面操作，勿发送验证码。发布终端可见提示。
+3. 人工检查选中的成片后运行以下命令。将示例抖音号、文件、标题和文案改为真实值。默认只填投稿页并留给本人点发布，确认要由程序点击时在本次命令末尾添加 `--submit`。不要对已经打开的草稿再运行一次。程序不替你选择自主声明，按平台提示如实操作。
+
+```bash
+./studio publish "/路径/切片/标题.mp4" --account "目标抖音号" --title "标题" --desc "发布文案"
+```
+
+4. 使用 --submit 后程序会等待作品管理页按标题核对，并记录审核中、已列出、未通过或待核对。管理页仅核对首屏加载到的作品，审核中不代表公开。手动点击发布请在管理页自行确认。同文件内容的自动提交使用本机指纹记录防重，未确认结果禁止自动重发。切勿自动清空 posts 目录。退出用 `./studio close`。
+5. 只有本机用户可以访问控制套接字；账号登录资料、投稿记录和队列位于 ~/Library/Application Support/DouyinLiveStudio。删除 chrome 目录会丢失专用登录。平台仍可要求重新验证。
+
+## 验证边界
+
+`python3 -m unittest -v` 用临时目录、模拟房间状态和替身浏览器验证录制状态转移、分段、重连、转码等待、重启恢复、内容防重和账号不符。 `./studio browser-test` 使用临时 Chrome 档案和本地页面验证窗口复用与重启保留数据。两种测试均不发布视频。平台改版后选择器可能需要更新。

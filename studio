@@ -1,0 +1,17 @@
+#!/bin/bash
+set -eu
+umask 077
+cd "$(dirname "$0")"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export STUDIO_HOME="${STUDIO_HOME:-$HOME/Library/Application Support/DouyinLiveStudio}"
+mkdir -p "$STUDIO_HOME"
+export SAU="${SAU:-$PWD/../social-auto-upload}"
+export RECORDER="${RECORDER:-$PWD/../outputs/DouyinLiveRecorder}"
+if [ -d "$STUDIO_HOME/vendor/recorder" ] && [ ! -f "$RECORDER/main.py" ]; then export RECORDER="$STUDIO_HOME/vendor/recorder"; fi
+if [ -d "$STUDIO_HOME/vendor/uploader" ] && [ ! -f "$SAU/sau_cli.py" ]; then export SAU="$STUDIO_HOME/vendor/uploader"; fi
+case "${1:-help}" in
+  record) exec "$RECORDER/.venv/bin/python" monitor.py ;;
+  browser-test) exec "$SAU/.runtime/bin/python" browser_smoke.py ;;
+  browser) exec "$SAU/.runtime/bin/python" publisher.py ;;
+  *) exec python3 cli.py "$@" ;;
+esac

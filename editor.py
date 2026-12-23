@@ -1,0 +1,179 @@
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+from highlights import transcribe, select, title_for, ass_text
+import tempfile
+import time
+from pathlib import Path
+
+from common import HOME, ROOT, SKILL, read, write, identity
+
+
+def tool(name, *args, writing=False, env=None):
+    cmd = [sys.executable, str(SKILL/(name+'.py')), *map(str,args), '--json']
+    for dry in ([True,False] if writing else [False]):
+        run = subprocess.run(cmd + (['--dry-run'] if dry else []),
+                             capture_output=True, text=True, timeout=7200,env=env)
+        try:
+            doc = json.loads(run.stdout)
+        except ValueError:
+            raise RuntimeError(name + ' 未返回 JSON ' + run.stderr[-240:])
+        if run.returncode or (writing and not dry and not doc.get('verified')):
+            raise RuntimeError(name + ' ' + str(doc.get('error',doc.get('verification')))[:400])
+    return doc
+
+
+def render(src, dest, span=None, subtitles=True, corrected=None):
+    src = Path(src).resolve()
+    auto = dest is None
+    folder = src.parent/'切片' if auto else Path(dest).resolve().parent
+    folder.mkdir(parents=True,exist_ok=True)
+    probe = tool('probe',src)
+    duration = probe['duration']
+    if not probe.get('video') or not probe.get('audio'):
+        raise ValueError('缺少音视频流')
+    if span is None and duration<30:
+        return {'skipped':'素材不足 30 秒'}
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        tmp = Path(tmp)
+        rows, hook = [], None
+        if span is None:
+            rows,length = transcribe(src,tmp,tool)
+            if abs(length-duration)>1:
+                return {'skipped':'音频时间戳不连续，需要人工校准'}
+            plan = select(rows,tool('scenes',src,'--highlights',3,'--target',135)['audio_peaks'],duration)
+            if not plan:
+                return {'skipped':'没有找到可靠的对白反应，需人工复核'}
+            start,end,hook = plan
+            rows = [r for r in rows if r['a']>=start and r['b']<=end+.15]
+        else:
+            start,end = span
+        if not 0 <= start < end <= duration+.001 or not 29.999<=end-start<=90.001:
+            raise ValueError('请指定原片内 30 到 90 秒的片段')
+        if auto:
+            dest = folder/(title_for(rows,hook)+'.mp4')
+        dest = Path(dest).absolute()
+        if dest.exists() or dest.is_symlink() or dest.suffix!='.mp4' or dest==src:
+            raise ValueError('文件名冲突，请手动指定新的标题')
+        for ext in ('.ass','.png','.json'):
+            if dest.with_suffix(ext).exists():
+                raise ValueError('同名预览或字幕已存在')
+        job = tmp/'project.json'
+        video = tmp/'vertical.mp4'
+        write(job,dict(clips=[{'src':str(src),'in':start,'out':end}],
+                       frame=dict(width=1080,aspect='9:16',fps=30,fit='blur'),
+                       loudness=dict(lufs=-14,tp=-1.8),output=str(video)))
+        result = tool('render',job,'--intermediate-preset','veryfast',writing=True)
+        if subtitles:
+            if span is not None and not corrected:
+                rows,length = transcribe(video,tmp,tool)
+            script = tmp/'captions.ass'
+            if corrected:
+                shutil.copyfile(corrected,script)
+            else:
+                script.write_text(ass_text(dest.stem,rows,start if span is None else 0,
+                              end if span is None else end-start,probe['video']['width']>probe['video']['height']))
+            out = tmp/'caption.mp4'
+            result = tool('caption',video,'--ass',script,'--preset','veryfast','-o',out,writing=True)
+            video = out
+        file_id = result['output_identity']
+        check = tool('check',video,'--platform','tiktok','--expect-identity',
+                     f"{file_id['size']}:{file_id['mtime_ns']}")
+        if check['failed']:
+            raise RuntimeError('输出格式检查未通过')
+        info = tool('probe',video)
+        v = info['video']
+        if (v['width'],v['height'],v['fps']) != (1080,1920,30) or abs(info['duration']-(end-start))>1:
+            raise RuntimeError('竖屏参数或时长异常')
+        sheet = dest.with_suffix('.png')
+        tool('look',video,'--tiles','3x2','--width','720','-o',tmp/'sheet.png')
+        result = dict(source=str(src),start=start,end=end,file=str(dest),sheet=str(sheet),
+                    duration=info['duration'],warnings=check['warnings'],identity=identity(video),status='待复核',
+                    uncertain=sum(r['confidence']<.78 for r in rows))
+        write(dest.with_suffix('.json'),result)
+        if subtitles:
+            os.link(script,dest.with_suffix('.ass'))
+        os.link(tmp/'sheet.png',sheet)
+        os.link(video,dest)
+        return result
+
+
+def discover(data):
+    files = set()
+    for part in data['sources']:
+        for f in Path(part['folder']).iterdir():
+            if not f.name.startswith(part['anchor']+'_') or f.suffix.lower() not in ('.ts','.mp4','.mkv','.flv'):
+                continue
+            if f.is_symlink() or not f.is_file():
+                continue
+            stat = f.stat()
+            born = getattr(stat,'st_birthtime',stat.st_mtime)
+            if part['since'] <= born <= data['ended']+1:
+                files.add(f)
+    # A remuxed MP4 may be created after the first offline poll.
+    return sorted({p.with_suffix('.mp4') if p.with_suffix('.mp4').is_file() else p for p in files})
+
+
+def process(job, data):
+    if data['status']=='waiting':
+        sources = discover(data)
+        snapshot = {str(p):identity(p) for p in sources}
+        if not sources or snapshot != data.get('snapshot'):
+            data.update(snapshot=snapshot,stable=time.time())
+            if time.time()-data['ended']>7200 and not sources:
+                raise RuntimeError('未找到本场录像')
+            write(job,data)
+            return
+        if time.time()-data['stable'] < 15:
+            return
+        if any(f.suffix=='.ts' for f in sources):
+            if time.time()-data['ended']>3600:
+                raise RuntimeError('等待 TS 转 MP4 超时，保留原文件')
+            return
+        if sys.platform=='darwin':
+            # A stalled writer may not change file size during the stability window.
+            for src in sources:
+                proc = subprocess.run(['/usr/sbin/lsof','-F','a',str(src)],capture_output=True,text=True)
+                if any(line in ('aw','au') for line in proc.stdout.splitlines()):
+                    return
+        data.update(status='editing',results={})
+        write(job,data)
+    for raw,signature in data['snapshot'].items():
+        if raw in data['results']:
+            continue
+        src = Path(raw)
+        if identity(src)!=signature:
+            raise RuntimeError('录像仍在变化，请待转码完成重试')
+        # Recover a finished output if the process stopped before saving the job.
+        for sidecar in (src.parent/'切片').glob('*.json'):
+            item = read(sidecar)
+            video = sidecar.with_suffix('.mp4')
+            if item.get('source')==str(src) and video.exists() and item.get('identity')==identity(video):
+                data['results'][raw]=item
+                break
+        else:
+            data['results'][raw]=render(src,None)
+        write(job,data)
+    data.update(status='review')
+    write(job,data)
+
+
+def worker():
+    guard = (HOME/'editor.lock').open('a+')
+    fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    os.nice(8)
+    while True:
+        for job in sorted((HOME/'queue').glob('*.json')):
+            data = read(job)
+            if data['status'] not in ('waiting','editing'):
+                continue
+            try:
+                process(job,data)
+            except Exception as exc:
+                data.update(status='error',error=str(exc)[:500])
+                write(job,data)
+            print(job.stem,data['status'],flush=True)
+        time.sleep(5)
