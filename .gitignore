@@ -5,3 +5,5 @@
 !studio
 !setup.sh
 !*.command
+
+!install_sense.sh

@@ -4,7 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
-from highlights import transcribe, select, title_for, ass_text
+from timeline import timeline
+from highlights import transcribe, choose, acoustic_peaks, title_for, ass_text
 import tempfile
 import time
 from pathlib import Path
@@ -39,16 +40,18 @@ def render(src, dest, span=None, subtitles=True, corrected=None):
         return {'skipped':'素材不足 30 秒'}
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         tmp = Path(tmp)
-        rows, hook = [], None
+        rows, hook, windows = [], None, []
         if span is None:
             rows,length = transcribe(src,tmp,tool)
-            if abs(length-duration)>1:
-                return {'skipped':'音频时间戳不连续，需要人工校准'}
-            plan = select(rows,tool('scenes',src,'--highlights',3,'--target',135)['audio_peaks'],duration)
+            windows = timeline(src,probe,length)
+            if not windows:
+                return {'skipped':'音画时间差无法可靠校准，待复核'}
+            if not any(b-a>=30 for a,b,_ in windows):
+                return {'skipped':'断流后没有连续 30 秒素材，待复核'}
+            plan = choose(rows,acoustic_peaks(tmp/'speech.wav'),windows)
             if not plan:
-                return {'skipped':'没有找到可靠的对白反应，需人工复核'}
-            start,end,hook = plan
-            rows = [r for r in rows if r['a']>=start and r['b']<=end+.15]
+                return {'skipped':'没有找到可靠的对白反应，需人工复核','windows':windows}
+            start,end,hook,rows = plan
         else:
             start,end = span
         if not 0 <= start < end <= duration+.001 or not 29.999<=end-start<=90.001:
@@ -91,8 +94,10 @@ def render(src, dest, span=None, subtitles=True, corrected=None):
         sheet = dest.with_suffix('.png')
         tool('look',video,'--tiles','3x2','--width','720','-o',tmp/'sheet.png')
         result = dict(source=str(src),start=start,end=end,file=str(dest),sheet=str(sheet),
-                    duration=info['duration'],warnings=check['warnings'],identity=identity(video),status='待复核',
-                    uncertain=sum(r['confidence']<.78 for r in rows))
+                    duration=info['duration'],windows=windows,warnings=check['warnings'],identity=identity(video),status='待复核',
+                    uncertain=sum(r['confidence']<.78 for r in rows),
+                    review_ranges=[[round(r['a']-start,2),round(r['b']-start,2)]
+                                   for r in rows if r['confidence']<.78] if span is None else [])
         write(dest.with_suffix('.json'),result)
         if subtitles:
             os.link(script,dest.with_suffix('.ass'))

@@ -1,6 +1,6 @@
 # 抖音直播工作台
 
-macOS 本机运行。监测和录制由 DouyinLiveRecorder 执行，剪辑使用本地 ffmpeg-skill 和 whisper.cpp，投稿通过 social-auto-upload 的 DouYinVideo 组件和独立 Chrome 完成。三个依赖均在仓库外。没有云端任务、远程控制端口或定时发布。
+macOS 本机运行。监测和录制由 DouyinLiveRecorder 执行，剪辑使用本地 ffmpeg-skill 和 SenseVoice 或 whisper.cpp，投稿通过 social-auto-upload 的 DouYinVideo 组件和独立 Chrome 完成。模型与第三方工具均在仓库外。没有云端任务、远程控制端口或定时发布。
 
 ## 启动
 
@@ -16,10 +16,11 @@ python3 main.py
 
 ## 安装和本地配置
 
-这台 Mac 复用同级目录的现有安装。新机器需要 Chrome、Python 3.12 或 3.13、uv、Git、ffmpeg、Node.js、whisper-cli 和已安装的 ffmpeg-skill。先准备有中文支持的 Whisper 模型，建议选用识别效果更好的多语言模型。示例路径按实际调整，可以在本机 shell 配置中导出，切勿提交配置。
+这台 Mac 复用同级目录的现有安装。新机器需要 Chrome、Python 3.12 或 3.13、uv、Git、ffmpeg、Node.js、whisper-cli 和已安装的 ffmpeg-skill。建议运行下方脚本安装中文模型。示例路径按实际调整，可以在本机 shell 配置中导出，切勿提交配置。
 
 ```bash
-export STUDIO_MODEL="$HOME/Library/Application Support/DouyinLiveStudio/ggml-base.bin"
+# 可选的 Whisper 备用模型放在 ~/Library/Application Support/DouyinLiveStudio/ggml-base.bin
+./install_sense.sh
 export FFMPEG_SKILL="$HOME/.agents/skills/ffmpeg-skill/scripts"
 ./setup.sh
 python3 -m unittest -v
@@ -28,11 +29,18 @@ python3 -m unittest -v
 
 可选变量 RECORDER 和 SAU 指定现有项目根目录。默认查找 ../outputs/DouyinLiveRecorder 和 ../social-auto-upload，否则 setup.sh 将两个指定版本装入本机应用支持目录下的 vendor。依赖路径自定义时从同一终端运行。首次安装后在录制器的 config/URL_config.ini 每行填一个直播间地址，例 `https://live.douyin.com/直播间号`，用实际数字替换直播间号。已有主播和 config/config.ini 沿用。新安装默认原画、每 1800 秒分段、TS 转 MP4、保存到 ~/Downloads。已有配置可在录制器本地修改。集成运行时禁用转码后删除原文件，注意 TS 和 MP4 会同时占用磁盘。
 
+## 中文语音识别
+
+运行 `./install_sense.sh` 下载并校验 SenseVoice int8 和词表，在本机工作台的 sense 目录建立独立环境。已有模型可指定目录 `./install_sense.sh /path/to/models`，需包含 model.int8.onnx 和 tokens.txt。原声和转写均在本机处理。未安装时使用本机 Whisper。显式指定 STUDIO_MODEL 会强制使用该 Whisper 模型，切回 SenseVoice 请取消该变量再启动。
+
+同一段音频分成 6、8 和 10 秒的窗口分别转写，按文字匹配程度筛选字幕。匹配分只表示两遍结果的一致程度，多轮识别也可能听错。多人抢话、口音和背景音乐仍需人工复核。模型与缓存不进仓库。
+
 ## 下播与剪辑
 
 - 录制器在内存中接入事件，源码不变。仅处理抖音明确直播状态 2 和结束状态 4。轮询失败、录制进程退出和切段没有结束事件。首次成功的结束轮询立即写入本场队列。网络或录制器本身的轮询间隔会影响发现时间。
 - 任务保存在本机工作台目录。独立低优先级进程检查本场文件，等待 MP4 出现、连续 15 秒大小和时间稳定且没有进程写入。异常退出后按场次与分段进度恢复，正在处理的分段会重新执行。单个 TS 转换失败会暂停本场，排查后再 retry。
-- 每个完整分段最多保留一条候选。离线中文转写和声音峰值结合提问、转折、情绪词、转写中的笑声寻找上下文。此方法不等同于语义审片，没有专用笑声分类器。不会跨文件拼接对白。短于 30 秒、明显时间漂移或缺少可靠线索时记录跳过原因。
+- 每个录制分段最多留一条 30～90 秒的候选。优先紧凑的提问、转折和真实反应，结合对白、音量变化和笑声线索。只有响声或重复文本时跳过。
+- 单音轨 AAC MP4 的音频和视频时长不一致时，读取采样时间表核对缺失时间，将字幕映射回原片。仅在连续区间内剪辑，绝不填造缺失的声音。JSON 的 windows 依次记录原声起点、终点和应加的秒数。无法核对、跨断点或没有足够连续对白时留待复核。
 - 输出在 ~/Downloads/抖音直播/主播名/切片/。MP4 竖屏 1080×1920、30 fps，原声响度归一化，画幅不裁切。标题优先选对白，旁边有 ASS、六帧 PNG 和 JSON。所有自动结果都待复核，尤其留意人名、口音、多人对话和自动标题。文件重名会保护原文件。切片元数据仅在本地。
 - 复核后可改 ASS，使用 JSON 中的原片起止秒数重新导出到新文件。修订时同步修改 ASS 里的标题。文件内字幕已烧录，检查器可能提示缺少独立字幕轨。
 

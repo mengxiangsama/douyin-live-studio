@@ -50,7 +50,7 @@ fi
 if [ -s ../work/ggml-base-q5_1-complete.bin ] && [ ! -e "$base/ggml-base.bin" ]; then
   cp ../work/ggml-base-q5_1-complete.bin "$base/ggml-base.bin"
 fi
-test -s "${STUDIO_MODEL:-$base/ggml-base.bin}" || { echo "请设置 STUDIO_MODEL 指向本地中文 Whisper 模型"; exit 1; }
+test -f "$base/sense/ready" || test -s "${STUDIO_MODEL:-$base/ggml-base.bin}" || { echo "请设置 STUDIO_MODEL 指向本地中文 Whisper 模型"; exit 1; }
 for cmd in python3 whisper-cli ffmpeg ffprobe; do command -v "$cmd"; done
 test -f "${FFMPEG_SKILL:-$HOME/.agents/skills/ffmpeg-skill/scripts}/render.py"
 (cd "$sau"; .runtime/bin/python -c 'from uploader.douyin_uploader.main import DouYinVideo')
