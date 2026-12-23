@@ -1,5 +1,6 @@
 """One local user, one persistent browser, one serialized publishing tab."""
 import asyncio
+import autopost
 import fcntl
 import hashlib
 import json
@@ -83,6 +84,8 @@ async def manage_result(page,title):
 
 async def publish(page,req,uploader):
     src,title = check_request(req)
+    if req.get('auto') and identity(src)!=req['identity']:
+        return '成片已变化'
     digest = fingerprint(src)
     ledger = HOME/'posts'/(digest+'.json')
     if ledger.exists():
@@ -125,6 +128,8 @@ async def publish(page,req,uploader):
             raise RuntimeError('不在抖音创作者中心')
         button = page.get_by_role('button',name='发布',exact=True)
         await button.wait_for(state='visible')
+        if req.get('auto') and read(autopost.CONFIG)!=req['auto']:
+            return '自动发布已关闭或更换绑定'
         write(ledger,dict(status='pending',title=title))
         await button.click()
         await asyncio.sleep(1)
@@ -176,7 +181,12 @@ async def serve(page,uploader):
     os.chmod(SOCKET,0o600)
     print('工作台已就绪',flush=True)
     async with server:
-        await stop.wait()
+        task = asyncio.create_task(autopost.run(page,uploader,publish,busy,stop))
+        try:
+            await stop.wait()
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
 
 
 async def main():
@@ -194,7 +204,8 @@ async def main():
         try:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             print('请在专用 Chrome 直接登录。保持窗口打开，可最小化。',flush=True)
-            await page.goto(UPLOAD,wait_until='commit',timeout=90000)
+            binding = autopost.CONFIG.exists() and read(autopost.CONFIG)['mode']=='binding'
+            await page.goto(autopost.DASHBOARD if binding else UPLOAD,wait_until='commit',timeout=90000)
             await serve(page,DouYinVideo)
         finally:
             SOCKET.unlink(missing_ok=True)

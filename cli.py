@@ -27,6 +27,8 @@ def main():
     commands = p.add_subparsers(dest='action')
     for verb in ['status','check','close','worker','jobs','help']:
         commands.add_parser(verb)
+    auto = commands.add_parser('auto')
+    auto.add_argument('mode',choices=['status','bind','off','resume'],default='status',nargs='?')
     retry = commands.add_parser('retry')
     retry.add_argument('id')
     clip = commands.add_parser('edit')
@@ -44,6 +46,9 @@ def main():
     a = p.parse_args()
     if a.action in ('publish','check','status','close'):
         request(vars(a))
+    elif a.action=='auto':
+        from autopost import configure
+        print(configure(a.mode))
     elif a.action=='worker':
         import editor
         editor.worker()
