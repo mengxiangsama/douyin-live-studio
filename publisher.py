@@ -162,6 +162,16 @@ async def serve(page,uploader):
             elif req['action']=='check':
                 async with busy:
                     msg = '投稿页可用' if await ready(page) else '请在当前窗口扫码登录'
+            elif req['action']=='review-check':
+                async with busy:
+                    cfg = read(autopost.CONFIG)
+                    if not await check_account(page,cfg.get('account')):
+                        msg = '账号未匹配'
+                    else:
+                        from cleanup import cards
+                        entries,scope = await cards(page)
+                        msg = (f'作品卡片 {len(entries)}，审核筛选 {scope or "未确认"}，'
+                               f'可确认 {sum(x["passed"] and bool(x["stamp"]) for x in entries)}')
             elif req['action']=='publish':
                 async with busy:
                     msg = await publish(page,req,uploader)

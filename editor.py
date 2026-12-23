@@ -144,7 +144,16 @@ def process(job, data):
                 proc = subprocess.run(['/usr/sbin/lsof','-F','a',str(src)],capture_output=True,text=True)
                 if any(line in ('aw','au') for line in proc.stdout.splitlines()):
                     return
-        data.update(status='editing',results={})
+        # Snapshot only the recorder's original TS alongside each remuxed MP4.
+        originals = {}
+        for src in sources:
+            ts = src.with_suffix('.ts')
+            if ts.is_file() and not ts.is_symlink() and any(
+                    str(ts.parent)==part['folder'] and ts.name.startswith(part['anchor']+'_')
+                    and part['since']<=getattr(ts.stat(),'st_birthtime',ts.stat().st_mtime)<=data['ended']+1
+                    for part in data['sources']):
+                originals[str(ts)] = identity(ts)
+        data.update(status='editing',results={},originals=originals)
         write(job,data)
     for raw,signature in data['snapshot'].items():
         if raw in data['results']:

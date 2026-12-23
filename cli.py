@@ -25,10 +25,10 @@ def request(payload):
 def main():
     p = argparse.ArgumentParser(description='直播工作台。录制用 ./studio record，登录用 ./studio browser')
     commands = p.add_subparsers(dest='action')
-    for verb in ['status','check','close','worker','jobs','help']:
+    for verb in ['status','check','review-check','close','worker','jobs','help']:
         commands.add_parser(verb)
     auto = commands.add_parser('auto')
-    auto.add_argument('mode',choices=['status','bind','off','resume'],default='status',nargs='?')
+    auto.add_argument('mode',choices=['status','bind','off','resume','cleanup-on','cleanup-off'],default='status',nargs='?')
     retry = commands.add_parser('retry')
     retry.add_argument('id')
     clip = commands.add_parser('edit')
@@ -44,7 +44,7 @@ def main():
     post.add_argument('--desc',default='')
     post.add_argument('--submit',action='store_true',help='确认账号和内容后提交，默认仅上传')
     a = p.parse_args()
-    if a.action in ('publish','check','status','close'):
+    if a.action in ('publish','check','review-check','status','close'):
         request(vars(a))
     elif a.action=='auto':
         from autopost import configure

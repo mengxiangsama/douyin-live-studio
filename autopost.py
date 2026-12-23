@@ -13,15 +13,18 @@ DASHBOARD = 'https://creator.douyin.com/creator-micro/home'
 def configure(mode):
     old = read(CONFIG) if CONFIG.exists() else {}
     if mode == 'bind':
-        cfg = dict(mode='binding',since=time.time())
+        cfg = dict(mode='binding',since=time.time(),cleanup=old.get('cleanup',False))
     elif mode == 'off':
-        cfg = dict(mode='off')
+        cfg = dict(mode='off',cleanup=old.get('cleanup',False))
+    elif mode in ('cleanup-on','cleanup-off'):
+        cfg = dict(old,cleanup=mode=='cleanup-on')
+        cfg.setdefault('mode','off')
     elif mode == 'resume':
         if not old.get('account') or old.get('mode')!='paused':
             raise ValueError('没有可恢复的暂停任务')
         cfg = dict(old,mode='on',message='')
     else:
-        return old.get('mode','off')+' '+old.get('message','')
+        return old.get('mode','off')+' '+('自动清理开启 ' if old.get('cleanup') else '')+old.get('message','')
     write(CONFIG,cfg)
     return cfg['mode']
 
@@ -70,13 +73,21 @@ async def tick(page,uploader,publish):
     try:
         pending = next_clip(cfg)
         if not pending:
+            if cfg.get('cleanup'):
+                from cleanup import inspect_queue
+                try:
+                    await inspect_queue(page,cfg)
+                except Exception as exc:
+                    print('清理暂缓，保留素材',type(exc).__name__,flush=True)
             return
         state,req = pending
         if read(CONFIG)!=cfg:
             return
+        submitted = time.time()
         msg = await publish(page,req,uploader)
         if msg.startswith('已提交'):
-            write(state,dict(result=msg))
+            write(state,dict(result=msg,account=cfg['account'],posted=time.time(),
+                             identity=req['identity'],submitted=submitted))
             print(req['title'],msg,flush=True)
             return
     except Exception as err:
