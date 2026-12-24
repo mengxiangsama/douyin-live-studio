@@ -57,7 +57,12 @@ async def cards(page, wanted=None):
                 break
     raw = await page.locator(CARD).evaluate_all("""els=>els.map(e=>{
         const field=n=>e.querySelector('[class*="creator-work-card__'+n+'"]')?.innerText||''
-        return {title:field('title').trim(),date:field('publish'),text:e.innerText,
+        const metrics = {};
+        for(const label of e.querySelectorAll('[class*="metric-label"]')){
+            const value = label.parentElement.querySelector('[class*="metric-value"]');
+            if(value) metrics[label.innerText.trim()]=value.innerText.trim();
+        }
+        return {metrics,title:field('title').trim(),date:field('publish'),text:e.innerText,
             status:[field('labels'),field('status'),field('publish')].join('\\n')}
     })""")
     if not page.url.startswith(MANAGE):
@@ -68,7 +73,7 @@ async def cards(page, wanted=None):
         stamp = None
         if d:
             stamp = datetime.strptime(d[0],'%Y年%m月%d日 %H:%M').replace(tzinfo=ZoneInfo('Asia/Shanghai')).timestamp()
-        rows.append(dict(title=r['title'],stamp=stamp,passed=passed(r['text'],r['status'],scope)))
+        rows.append(dict(title=r['title'],stamp=stamp,metrics=r.get('metrics',{}),passed=passed(r['text'],r['status'],scope)))
     return rows, scope
 
 

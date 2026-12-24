@@ -1,5 +1,6 @@
 """One local user, one persistent browser, one serialized publishing tab."""
 import asyncio
+import time
 import autopost
 import fcntl
 import hashlib
@@ -67,18 +68,25 @@ async def check_account(page,expected):
     return False
 
 
-async def manage_result(page,title):
-    for _ in range(35):
-        body = await page.locator('body').inner_text()
-        if title in body:
-            part=body.split(title,1)[1][:250]
-            if '未通过' in part or '已下架' in part:
+async def manage_result(page,title,submitted):
+    from cleanup import CARD, cards, confirmed
+    for _ in range(12):
+        matches = await page.locator(CARD).evaluate_all("""(els,title)=>els.filter(e=>
+          e.querySelector('[class*="creator-work-card__title"]')?.innerText.trim()===title
+        ).map(e=>e.innerText)""",title)
+        if len(matches)>1:
+            return 'pending'
+        if matches:
+            if re.search('未通过|已下架|审核失败|违规',matches[0]):
                 return 'rejected'
-            if '审核中' in part:
+            if '审核中' in matches[0]:
                 return 'reviewing'
-            if '播放' in part and '编辑作品' in part:
-                return 'listed'
+            break
         await asyncio.sleep(1)
+    if page.url.startswith(MANAGE):
+        entries,_ = await cards(page,{title})
+        if confirmed(entries,title,dict(submitted=submitted,posted=time.time())):
+            return 'listed'
     return 'pending'
 
 
@@ -122,6 +130,10 @@ async def publish(page,req,uploader):
             await asyncio.sleep(1)
         else:
             raise RuntimeError('上传超时，请检查页面')
+        if req.get('auto'):
+            body = await page.locator('body').inner_text()
+            if re.search('身份验证|安全验证|请完成验证|账号异常|禁止投稿|违规提示|发布受限|扫码登录',body):
+                return '平台要求验证或提示异常，请在专用窗口处理'
         if not req.get('submit'):
             return '已上传，未点击发布，请在常驻页检查'
         if urlparse(page.url).hostname != 'creator.douyin.com':
@@ -130,6 +142,7 @@ async def publish(page,req,uploader):
         await button.wait_for(state='visible')
         if req.get('auto') and read(autopost.CONFIG)!=req['auto']:
             return '自动发布已关闭或更换绑定'
+        submitted = time.time()
         write(ledger,dict(status='pending',title=title))
         await button.click()
         await asyncio.sleep(1)
@@ -137,7 +150,7 @@ async def publish(page,req,uploader):
             await button.click()
         for i in range(600):
             if page.url.startswith(MANAGE):
-                state=await manage_result(page,title)
+                state=await manage_result(page,title,submitted)
                 write(ledger,dict(status=state,title=title))
                 return {'listed':'已提交，作品列表已找到','reviewing':'已提交，审核中',
                         'rejected':'平台未通过，请核对作品页','pending':'状态待确认，已锁定投稿'}[state]
@@ -156,12 +169,21 @@ async def serve(page,uploader):
         try:
             req = json.loads(await asyncio.wait_for(reader.readline(),5))
             if req['action']=='status':
-                msg = '浏览器已连接，'+('投稿中' if busy.locked() else '空闲')
+                msg = '浏览器已连接，'+('正在处理任务' if busy.locked() else '空闲')
             elif busy.locked():
                 msg = '当前有任务，请稍后重试'
             elif req['action']=='check':
                 async with busy:
                     msg = '投稿页可用' if await ready(page) else '请在当前窗口扫码登录'
+            elif req['action'] in ('refresh','audit'):
+                async with busy:
+                    import operations
+                    cfg = read(autopost.CONFIG)
+                    if req['action']=='audit':
+                        msg = await operations.audit(HOME,cfg,page)
+                    else:
+                        done = await operations.daily(HOME,cfg,page,operations.local(time.time()),force=True)
+                        msg = '已更新，执行 ./studio ops today 查看' if done else '未读到已发布作品'
             elif req['action']=='review-check':
                 async with busy:
                     cfg = read(autopost.CONFIG)

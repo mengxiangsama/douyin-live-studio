@@ -27,6 +27,9 @@ def main():
     commands = p.add_subparsers(dest='action')
     for verb in ['status','check','review-check','close','worker','jobs','help']:
         commands.add_parser(verb)
+    ops = commands.add_parser('ops')
+    ops.add_argument('mode',choices=['enable','disable','queue','report','today','refresh','audit','samples','status'],default='status',nargs='?')
+    ops.add_argument('csv',type=Path,nargs='?')
     auto = commands.add_parser('auto')
     auto.add_argument('mode',choices=['status','bind','off','resume','cleanup-on','cleanup-off'],default='status',nargs='?')
     retry = commands.add_parser('retry')
@@ -46,6 +49,14 @@ def main():
     a = p.parse_args()
     if a.action in ('publish','check','review-check','status','close'):
         request(vars(a))
+    elif a.action=='ops':
+        if a.mode in ('refresh','audit'):
+            return request(dict(action=a.mode))
+        from operations import command
+        try:
+            print(command(HOME,a.mode,a.csv))
+        except (ValueError,OSError) as exc:
+            p.error(str(exc))
     elif a.action=='auto':
         from autopost import configure
         print(configure(a.mode))

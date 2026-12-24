@@ -24,6 +24,8 @@ async def run():
 
     with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
         publisher.SOCKET=Path(tmp)/'test.sock'
+        publisher.HOME = publisher.autopost.HOME = Path(tmp)
+        publisher.autopost.CONFIG = Path(tmp)/'auto.json'
         landing=Path(tmp)/'local.html'
         landing.write_text('<input class="upload-btn-input" type="file">')
         publisher.UPLOAD=landing.as_uri()
@@ -46,6 +48,17 @@ async def run():
                         await asyncio.sleep(.02)
                     assert await send('check')=='投稿页可用'
                     assert await send('check')=='投稿页可用'
+                    import cleanup
+                    managed=Path(tmp)/'manage.html'
+                    managed.write_text('''<article class="creator-work-card">
+                        <div class="creator-work-card__title">测试作品</div>
+                        <div class="creator-work-card__publish">2026年12月23日 12:00</div>
+                        <div class="creator-work-card__labels">已发布</div>
+                        <div><span class="metric-label">播放</span>
+                        <span class="metric-value">1.2万</span></div></article>''',encoding='utf-8')
+                    cleanup.MANAGE=managed.as_uri()
+                    entries,_=await cleanup.cards(page)
+                    assert entries[0]['passed'] and entries[0]['metrics']['播放']=='1.2万'
                     assert len(ctx.pages)==1 and ctx.pages[0] is page
                     assert os.stat(publisher.SOCKET).st_mode & 0o777 == 0o600
                     await send('close')

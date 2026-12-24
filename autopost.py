@@ -1,5 +1,6 @@
 """Consume only new recorder jobs, serialized with the manual publishing tab."""
 import asyncio
+import operations
 import re
 import time
 from pathlib import Path
@@ -13,9 +14,9 @@ DASHBOARD = 'https://creator.douyin.com/creator-micro/home'
 def configure(mode):
     old = read(CONFIG) if CONFIG.exists() else {}
     if mode == 'bind':
-        cfg = dict(mode='binding',since=time.time(),cleanup=old.get('cleanup',False))
+        cfg = dict(mode='binding',since=time.time(),cleanup=old.get('cleanup',False),operations=old.get('operations',False))
     elif mode == 'off':
-        cfg = dict(mode='off',cleanup=old.get('cleanup',False))
+        cfg = dict(mode='off',cleanup=old.get('cleanup',False),operations=old.get('operations',False))
     elif mode in ('cleanup-on','cleanup-off'):
         cfg = dict(old,cleanup=mode=='cleanup-on')
         cfg.setdefault('mode','off')
@@ -71,8 +72,17 @@ async def tick(page,uploader,publish):
     if cfg['mode']!='on':
         return
     try:
-        pending = next_clip(cfg)
+        scheduled = cfg.get('operations')
+        now = operations.local(time.time())
+        pending = operations.choose(HOME,cfg,now) if scheduled else next_clip(cfg)
         if not pending:
+            if scheduled:
+                try:
+                    await operations.daily(HOME,cfg,page,now)
+                except PermissionError:
+                    raise
+                except Exception as exc:
+                    print('日报暂缓',type(exc).__name__,flush=True)
             if cfg.get('cleanup'):
                 from cleanup import inspect_queue
                 try:
@@ -84,12 +94,16 @@ async def tick(page,uploader,publish):
         if read(CONFIG)!=cfg:
             return
         submitted = time.time()
+        if scheduled:
+            write(Path(req['slot']),dict(title=req['title'],time=submitted))
         msg = await publish(page,req,uploader)
         if msg.startswith('已提交'):
             write(state,dict(result=msg,account=cfg['account'],posted=time.time(),
-                             identity=req['identity'],submitted=submitted))
+                             identity=req['identity'],submitted=submitted,feature=req.get('feature',{})))
             print(req['title'],msg,flush=True)
             return
+    except (PermissionError,ValueError) as err:
+        msg = str(err)
     except Exception as err:
         msg = '请核对作品管理页和本地文件 '+type(err).__name__
     if read(CONFIG)==cfg:
