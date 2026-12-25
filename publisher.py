@@ -2,6 +2,7 @@
 import asyncio
 import time
 import autopost
+import topics
 import fcntl
 import hashlib
 import json
@@ -112,7 +113,8 @@ async def publish(page,req,uploader):
         return '无法核对作品列表，已暂停'
     if not await ready(page):
         return '请在常驻窗口完成登录，再重新提交'
-    app = uploader(title,str(src),[],0,'',desc=req['desc'],headless=False,debug=False)
+    tags,target = topics.metadata(HOME,src,req.get('auto'))
+    app = uploader(title,str(src),tags,0,'',desc=req['desc'],headless=False,debug=False)
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp)/'clip.mp4'
         shutil.copyfile(src,copy)
@@ -121,7 +123,9 @@ async def publish(page,req,uploader):
         await page.locator(INPUT).first.set_input_files(str(copy))
         await page.wait_for_url('https://creator.douyin.com/creator-micro/content/**',
                                 wait_until='domcontentloaded')
-        await app.fill_title_and_description(page,title,req['desc'],[])
+        await app.fill_title_and_description(page,title,req['desc'],tags)
+        if target:
+            await topics.mention(page,target)
         for _ in range(360):
             if await page.get_by_text("上传失败",exact=False).first.is_visible():
                 raise RuntimeError('上传失败，尚未提交')
@@ -134,6 +138,8 @@ async def publish(page,req,uploader):
             body = await page.locator('body').inner_text()
             if re.search('身份验证|安全验证|请完成验证|账号异常|禁止投稿|违规提示|发布受限|扫码登录',body):
                 return '平台要求验证或提示异常，请在专用窗口处理'
+        if target:
+            await topics.verify(page,tags,target)
         if not req.get('submit'):
             return '已上传，未点击发布，请在常驻页检查'
         if urlparse(page.url).hostname != 'creator.douyin.com':

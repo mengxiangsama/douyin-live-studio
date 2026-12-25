@@ -116,3 +116,20 @@ CSV 使用 UTF-8。可分别填作品或评论，留空字段不会补写，导�
 ## 验证边界
 
 `python3 -m unittest -v` 用临时目录、模拟房间状态和替身浏览器验证录制状态转移、分段、重连、转码等待、重启恢复、内容防重和账号不符。 `./studio browser-test` 使用临时 Chrome 档案和本地页面验证窗口复用与重启保留数据。两种测试均不发布视频。平台改版后选择器可能需要更新。
+
+### 自动投稿话题和 @
+
+在本机工作台目录 `~/Library/Application Support/DouyinLiveStudio/topics.json` 按主播目录名配置。下面使用虚构账号。
+
+```json
+{
+  "示例主播": {
+    "name": "示例主播",
+    "handle": "demo123",
+    "tags": ["示例主播", "直播切片"],
+    "when": {"穿越火线": ["穿越火线", "CF端游"]}
+  }
+}
+```
+
+仅自动提交「主播目录/切片/标题.mp4」时生效。标题和同名 ASS 对白命中关键词时追加话题，去重后最多五个。手动发布与未配置的主播保持原样。昵称和抖音号须同时匹配唯一候选。缺少话题、无法确认真实 @ 或识别不出候选时暂停，先核对专用页和投稿记录，避免重复发布。配置在每次投稿时读取，无需重启。离线测试可运行 `SAU="$HOME/Library/Application Support/DouyinLiveStudio/vendor/uploader" "$HOME/Library/Application Support/DouyinLiveStudio/vendor/uploader/.runtime/bin/python" topic_smoke.py`，将 SAU 替换为实际上传器目录。
