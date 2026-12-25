@@ -50,15 +50,13 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
         cleanup.NEXT = 0
         with patch('cleanup.check_account',AsyncMock(return_value=account)), \
              patch('cleanup.cards',AsyncMock(return_value=(self.rows,'审核通过'))), \
-             patch('cleanup.subprocess.run') as trash:
-            trash.side_effect = lambda cmd,**kwargs: [Path(p).unlink() for p in cmd[1:]]
+             patch('cleanup.delete_clip',wraps=cleanup.delete_clip) as remove:
             await cleanup.inspect_queue(None,self.cfg)
-            return trash
+            return remove
 
 
     async def sources(self, verify=None):
-        with patch('cleanup.validate',side_effect=verify), patch('cleanup.trash') as move:
-            move.side_effect = lambda files: [p.unlink() for p in files]
+        with patch('cleanup.validate',side_effect=verify), patch('cleanup.delete_original',wraps=cleanup.delete_original) as move:
             await cleanup.clean_sources(self.cfg)
             return move
 
@@ -67,7 +65,7 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
         for p in (self.home/'auto-results'/'abc').glob('*.json'):
             p.unlink()
         move = await self.sources()
-        self.assertEqual(move.call_count,2)
+        self.assertEqual(move.call_count,4)
         self.assertEqual([f.exists() for f in self.files],[True,False,False]*2)
         self.assertTrue(self.skipped.exists())
         self.assertEqual(len(list(operations.candidates(self.home,self.cfg))),2)
@@ -75,18 +73,59 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
         (await self.sources()).assert_not_called()
         (await self.check()).assert_not_called()
 
+    async def test_no_trash_and_restart_after_partial_failure(self):
+        original = cleanup.delete_original
+        def interrupt(path, sig):
+            if path == self.files[1]:
+                raise PermissionError('blocked')
+            original(path,sig)
+        with patch('cleanup.validate'), patch('cleanup.subprocess.run') as trash, \
+             patch('cleanup.delete_original',side_effect=interrupt):
+            await cleanup.clean_sources(self.cfg)
+            trash.assert_not_called()
+        self.assertFalse(self.files[2].exists())
+        self.assertTrue(self.files[1].is_file())
+        self.files[2].write_bytes(b'new recording')
+        move = await self.sources()
+        self.assertEqual(move.call_count,1)
+        self.assertFalse(self.files[1].exists())
+        self.assertEqual(self.files[2].read_bytes(),b'new recording')
+        self.assertTrue(self.files[0].exists())
+        self.assertEqual(read(self.job)['sources_recycled']['one']['method'],'unlink')
+
+    def test_direct_delete_rejects_unrelated_paths(self):
+        link = self.files[1].with_name('redirect.mp4')
+        link.symlink_to(self.files[1])
+        for path in [link,self.files[0],self.job]:
+            with self.assertRaises(ValueError):
+                cleanup.delete_original(path,identity(path))
+            self.assertTrue(path.exists())
+
+    def test_clip_guard(self):
+        clip = self.files[0]
+        link = clip.with_name('替身.mp4')
+        link.symlink_to(clip)
+        for path in [self.files[1],link,self.job]:
+            with self.assertRaises(ValueError):
+                cleanup.delete_clip(path,identity(path))
+        with self.assertRaises(ValueError):
+            cleanup.delete_clip(clip,[0,0])
+        self.assertTrue(clip.exists())
+
     async def test_separate_approvals(self):
         await self.sources()
         self.rows[1]['passed'] = False
         (await self.check()).assert_not_called()
-        trash = await self.check()
-        trash.assert_called_once_with(['/usr/bin/trash',str(self.files[0])],check=True,timeout=120)
+        signature = identity(self.files[0])
+        remove = await self.check()
+        remove.assert_called_once_with(self.files[0],signature)
+        self.assertFalse(self.files[0].exists())
         self.assertEqual(read(self.job)['status'],'review')
         self.assertTrue(self.files[3].exists())
         self.rows[1]['passed'] = True
         (await self.check()).assert_not_called()
         (await self.check()).assert_called_once()
-        self.assertEqual(read(self.job)['status'],'trashed')
+        self.assertEqual(read(self.job)['status'],'cleaned')
         self.assertTrue(self.skipped.exists())
         (await self.check()).assert_not_called()
 

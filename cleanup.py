@@ -1,4 +1,4 @@
-"""Only recycle validated local media of a completed automatic job."""
+"""Permanently delete verified recordings and approved local clips separately."""
 import asyncio
 import json
 import re
@@ -135,10 +135,18 @@ def validate(clip, expected):
         raise ValueError('切片解码不完整')
 
 
-def trash(files):
-    subprocess.run(['/usr/bin/trash', *map(str,files)], check=True, timeout=120)
-    if any(p.exists() for p in files):
-        raise RuntimeError('未全部移入废纸篓')
+def delete_original(path, signature):
+    if (path.parent.parent != ROOT or path.parent.name == '切片'
+            or path.suffix not in ('.ts', '.mp4') or not unchanged(path,signature)):
+        raise ValueError('原片路径或文件记录不匹配')
+    path.unlink()
+
+
+def delete_clip(path, signature):
+    if (path.parent.parent.parent != ROOT or path.parent.name != '切片'
+            or path.suffix != '.mp4' or not unchanged(path,signature)):
+        raise ValueError('切片路径或文件记录不匹配')
+    path.unlink()
 
 
 def current(job, data, cfg):
@@ -154,7 +162,10 @@ async def clean_sources(cfg, only=None):
             if title in data.get('sources_recycled', {}):
                 continue
             try:
-                files = {**originals, clip:item['identity']}
+                # A TS may already have been removed before a restart.
+                deleted = data.get('originals_deleted', {})
+                remaining = {p:s for p,s in originals.items() if deleted.get(str(p)) != s}
+                files = {**remaining, clip:item['identity']}
                 if not all(unchanged(p,sig) for p,sig in files.items()):
                     continue
                 await asyncio.to_thread(validate,clip,item['duration'])
@@ -162,11 +173,17 @@ async def clean_sources(cfg, only=None):
                     return
                 if not all(unchanged(p,sig) for p,sig in files.items()):
                     continue
-                trash(originals)
+                # Keep the MP4 until the associated TS has been removed.
+                for path, sig in sorted(remaining.items(), key=lambda pair: pair[0].suffix != '.ts'):
+                    if not current(job,data,cfg) or not unchanged(clip,item['identity']):
+                        return
+                    delete_original(path,sig)
+                    data.setdefault('originals_deleted', {})[str(path)] = sig
+                    write(job,data)
                 data.setdefault('sources_recycled', {})[title] = dict(
-                    time=time.time(), identity=item['identity'], source=item['source'])
+                    time=time.time(), identity=item['identity'], source=item['source'], method='unlink')
                 write(job,data)
-                print('切片验证通过，原片已移入废纸篓', title, len(originals),flush=True)
+                print('切片验证通过，原片已永久删除', title, len(originals),flush=True)
             except Exception as exc:
                 print('原片清理未完成',title,type(exc).__name__,flush=True)
 
@@ -225,9 +242,9 @@ async def inspect_queue(page,cfg):
             if (not current(job,data,cfg) or not unchanged(clip,state['identity'])
                     or read(HOME/'auto-results'/job.stem/(clip.name+'.json')) != state):
                 continue
-            trash([clip])
+            delete_clip(clip,state['identity'])
             data.setdefault('clips_recycled',{})[title] = time.time()
             if set(data['clips_recycled']) == set(pairs(data,cfg)):
-                data.update(status='trashed',recycled=time.time())
+                data.update(status='cleaned',recycled=time.time())
             write(job,data)
-            print('审核通过，切片已移入废纸篓',title,flush=True)
+            print('审核通过，本地切片已永久删除',title,flush=True)
