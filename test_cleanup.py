@@ -39,7 +39,7 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
             data['originals'][str(ts)] = identity(ts)
             clip = folder/'切片'/(name+'.mp4')
             clip.write_bytes(b'clip')
-            data['results'][str(raw)] = dict(source=str(raw),file=str(clip),identity=identity(clip))
+            data['results'][str(raw)] = dict(source=str(raw),file=str(clip),identity=identity(clip),duration=35)
             write(home/'auto-results'/'abc'/(clip.name+'.json'),
                   dict(account='demo',result='已提交，审核中',submitted=140,posted=161,identity=identity(clip)))
             self.files.extend([clip,raw,ts])
@@ -55,27 +55,90 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
             await cleanup.inspect_queue(None,self.cfg)
             return trash
 
-    async def test_all_passed(self):
+
+    async def sources(self, verify=None):
+        with patch('cleanup.validate',side_effect=verify), patch('cleanup.trash') as move:
+            move.side_effect = lambda files: [p.unlink() for p in files]
+            await cleanup.clean_sources(self.cfg)
+            return move
+
+    async def test_before_post_and_restart(self):
+        import operations
+        for p in (self.home/'auto-results'/'abc').glob('*.json'):
+            p.unlink()
+        move = await self.sources()
+        self.assertEqual(move.call_count,2)
+        self.assertEqual([f.exists() for f in self.files],[True,False,False]*2)
+        self.assertTrue(self.skipped.exists())
+        self.assertEqual(len(list(operations.candidates(self.home,self.cfg))),2)
+        self.assertEqual(read(self.job)['status'],'review')
+        (await self.sources()).assert_not_called()
+        (await self.check()).assert_not_called()
+
+    async def test_separate_approvals(self):
+        await self.sources()
+        self.rows[1]['passed'] = False
         (await self.check()).assert_not_called()
         trash = await self.check()
-        self.assertEqual(set(trash.call_args.args[0][1:]),set(map(str,self.files)))
+        trash.assert_called_once_with(['/usr/bin/trash',str(self.files[0])],check=True,timeout=120)
+        self.assertEqual(read(self.job)['status'],'review')
+        self.assertTrue(self.files[3].exists())
+        self.rows[1]['passed'] = True
+        (await self.check()).assert_not_called()
+        (await self.check()).assert_called_once()
         self.assertEqual(read(self.job)['status'],'trashed')
         self.assertTrue(self.skipped.exists())
         (await self.check()).assert_not_called()
 
     async def test_protect(self):
+        await self.sources()
         (await self.check(False)).assert_not_called()
         self.rows[1]['passed'] = False
+        self.rows[0]['stamp'] = 900
         (await self.check()).assert_not_called()
-        self.rows[1].update(passed=True,stamp=900)
-        (await self.check()).assert_not_called()
-        self.rows[1]['stamp'] = 120
-        self.rows.append(self.rows[1])
+        self.rows[0]['stamp'] = 120
+        self.rows.append(self.rows[0])
         (await self.check()).assert_not_called()
         self.rows.pop()
         (await self.check()).assert_not_called()
-        self.files[2].write_bytes(b'new ts')
+        self.files[0].write_bytes(b'changed clip')
         (await self.check()).assert_not_called()
+
+    async def test_invalid_media(self):
+        (await self.sources(ValueError('broken'))).assert_not_called()
+        self.assertTrue(all(f.exists() for f in self.files))
+        (await self.check()).assert_not_called()
+        (await self.check()).assert_not_called()
+
+    async def test_change_during_validation(self):
+        self.files[2].write_bytes(b'changed ts')
+        (await self.sources(lambda clip,d:clip.write_bytes(b'changed'))).assert_not_called()
+        self.assertTrue(all(f.exists() for f in self.files))
+
+    async def test_disabled_during_validation(self):
+        def disable(*args):
+            write(self.home/'auto.json',dict(self.cfg,cleanup=False))
+        (await self.sources(disable)).assert_not_called()
+
+    async def test_incomplete_or_untrusted(self):
+        data = read(self.job)
+        for changes in [dict(status='editing'),dict(ended=80),dict(snapshot={}),dict(sources=[])]:
+            write(self.job,dict(data,**changes))
+            (await self.sources()).assert_not_called()
+        write(self.job,data)
+        self.cfg['cleanup'] = False
+        write(self.home/'auto.json',self.cfg)
+        (await self.sources()).assert_not_called()
+
+    def test_probe_rejects_bad_audio(self):
+        import json
+        streams = [dict(codec_type='video',width=1080,height=1920,duration=35,start_time=0),
+                   dict(codec_type='audio',duration=35,start_time=2)]
+        with patch('cleanup.subprocess.run') as run:
+            run.return_value.stdout = json.dumps(dict(streams=streams))
+            with self.assertRaises(ValueError):
+                cleanup.validate(self.files[0],35)
+            run.assert_called_once()
 
     def test_review(self):
         for text in ['审核中','未通过','已下架','申诉中','违规','发布失败']:

@@ -219,12 +219,15 @@ async def serve(page,uploader):
     os.chmod(SOCKET,0o600)
     print('工作台已就绪',flush=True)
     async with server:
+        from cleanup import source_worker
+        cleaner = asyncio.create_task(source_worker(stop))
         task = asyncio.create_task(autopost.run(page,uploader,publish,busy,stop))
         try:
             await stop.wait()
         finally:
             task.cancel()
-            await asyncio.gather(task,return_exceptions=True)
+            cleaner.cancel()
+            await asyncio.gather(task,cleaner,return_exceptions=True)
 
 
 async def main():

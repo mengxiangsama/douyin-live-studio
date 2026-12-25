@@ -1,5 +1,6 @@
 """Only recycle validated local media of a completed automatic job."""
 import asyncio
+import json
 import re
 import subprocess
 import time
@@ -85,78 +86,148 @@ def confirmed(rows,title,state):
     return bool(r['passed'] and r['stamp'] and state['submitted']-60<=r['stamp']<=state['posted']+60)
 
 
-def plan(job,data,cfg):
-    if (data['status']!='review' or data['ended']<cfg['since']
-            or set(data['results'])!=set(data['snapshot'])):
-        return
-    files, receipts = {}, {}
-    for raw,item in data['results'].items():
+def pairs(data, cfg):
+    """Only finalized recorder jobs with unambiguous one-to-one provenance."""
+    if (not cfg.get('cleanup') or cfg.get('mode') != 'on' or not cfg.get('account')
+            or data.get('status') != 'review' or data['ended'] < cfg['since']
+            or set(data['results']) != set(data['snapshot'])):
+        return {}
+    result = {}
+    for raw, item in data['results'].items():
         if item.get('skipped'):
             continue
-        src = Path(raw)
-        clip = Path(item['file'])
-        if (item.get('source')!=raw or src.parent.parent!=ROOT or
-                not any(str(src.parent)==part['folder'] and src.name.startswith(part['anchor']+'_')
-                        for part in data['sources']) or clip.parent!=src.parent/'切片'
-                or clip.suffix!='.mp4' or src.suffix!='.mp4' or clip.stem in receipts):
-            return
-        receipt = HOME/'auto-results'/job.stem/(clip.name+'.json')
-        if not receipt.is_file():
-            return
-        state = read(receipt)
-        if (state.get('account')!=cfg['account'] or state.get('identity')!=item['identity']
-                or not state.get('result','').startswith('已提交') or state['submitted']<data['ended']):
-            return
-        receipts[clip.stem] = state
-        files[clip] = item['identity']
-        files[src] = data['snapshot'][raw]
+        src, clip = Path(raw), Path(item['file'])
+        if (item.get('source') != raw or src.parent.parent != ROOT or
+                not any(str(src.parent) == part['folder'] and src.name.startswith(part['anchor']+'_')
+                        for part in data['sources']) or clip.parent != src.parent/'切片'
+                or clip.suffix != '.mp4' or src.suffix != '.mp4' or clip.stem in result):
+            return {}
+        originals = {src: data['snapshot'][raw]}
         ts = src.with_suffix('.ts')
-        if str(ts) in data.get('originals',{}):
-            files[ts] = data['originals'][str(ts)]
-    if receipts:
-        return files, receipts
+        if str(ts) in data.get('originals', {}):
+            originals[ts] = data['originals'][str(ts)]
+        result[clip.stem] = (clip, item, originals)
+    return result
 
 
-def recycle(job,data,cfg,files):
-    if read(HOME/'auto.json')!=cfg or read(job)!=data:
-        return
-    for p,signature in files.items():
-        if (p.resolve()!=p or not p.is_file() or p.is_symlink() or identity(p)!=signature):
-            print('文件已变化，保留本场素材',job.stem,flush=True)
-            return
-    subprocess.run(['/usr/bin/trash',*map(str,files)],check=True,timeout=120)
+def unchanged(path, signature):
+    return (path.resolve() == path and path.is_file() and not path.is_symlink()
+            and identity(path) == signature and signature[0] > 0)
+
+
+def validate(clip, expected):
+    probe = subprocess.run(['ffprobe','-v','error','-show_streams','-of','json',str(clip)],
+                           capture_output=True, check=True, timeout=30)
+    streams = json.loads(probe.stdout)['streams']
+    video, = [s for s in streams if s['codec_type']=='video']
+    audio, = [s for s in streams if s['codec_type']=='audio']
+    v, a = float(video['duration']), float(audio['duration'])
+    if not ((video['width'],video['height']) == (1080,1920) and 29.9 <= v <= 90.1
+            and abs(v-expected) <= .25 and abs(v-a) <= .25
+            and abs(float(video['start_time'])-float(audio['start_time'])) <= .25):
+        raise ValueError('切片规格或音画时间异常')
+    result = subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror','-threads','2',
+                             '-i',str(clip),'-map','0:v:0','-map','0:a:0',
+                             '-progress','pipe:1','-f','null','-'],
+                            capture_output=True, check=True, timeout=300)
+    frames = re.findall(rb'^frame=(\d+)', result.stdout, re.M)
+    if result.stderr or not frames or int(frames[-1]) < (v-.25)*30:
+        raise ValueError('切片解码不完整')
+
+
+def trash(files):
+    subprocess.run(['/usr/bin/trash', *map(str,files)], check=True, timeout=120)
     if any(p.exists() for p in files):
         raise RuntimeError('未全部移入废纸篓')
-    data.update(status='trashed',recycled=time.time())
-    write(job,data)
-    print('审核通过，已移入废纸篓',job.stem,len(files),flush=True)
+
+
+def current(job, data, cfg):
+    return read(HOME/'auto.json') == cfg and read(job) == data
+
+
+async def clean_sources(cfg, only=None):
+    for job in (HOME/'queue').glob('*.json'):
+        if only is not None and job != only:
+            continue
+        data = read(job)
+        for title, (clip, item, originals) in pairs(data,cfg).items():
+            if title in data.get('sources_recycled', {}):
+                continue
+            try:
+                files = {**originals, clip:item['identity']}
+                if not all(unchanged(p,sig) for p,sig in files.items()):
+                    continue
+                await asyncio.to_thread(validate,clip,item['duration'])
+                if not current(job,data,cfg):
+                    return
+                if not all(unchanged(p,sig) for p,sig in files.items()):
+                    continue
+                trash(originals)
+                data.setdefault('sources_recycled', {})[title] = dict(
+                    time=time.time(), identity=item['identity'], source=item['source'])
+                write(job,data)
+                print('切片验证通过，原片已移入废纸篓', title, len(originals),flush=True)
+            except Exception as exc:
+                print('原片清理未完成',title,type(exc).__name__,flush=True)
+
+
+async def source_worker(stop):
+    while not stop.is_set():
+        try:
+            config = HOME/'auto.json'
+            if config.is_file():
+                await clean_sources(read(config))
+        except Exception as exc:
+            print('原片清理暂缓',type(exc).__name__,flush=True)
+        await asyncio.sleep(30)
+
+
+def pending_clips(job, data, cfg):
+    for title, (clip,item,_) in pairs(data,cfg).items():
+        done = data.get('sources_recycled',{}).get(title,{})
+        if (title in data.get('clips_recycled',{}) or done.get('source') != item['source']
+                or done.get('identity') != item['identity'] or not unchanged(clip,item['identity'])):
+            continue
+        receipt = HOME/'auto-results'/job.stem/(clip.name+'.json')
+        if not receipt.is_file():
+            continue
+        state = read(receipt)
+        if (state.get('account') == cfg['account'] and state.get('identity') == item['identity']
+                and state.get('result','').startswith('已提交') and state['submitted'] >= data['ended']):
+            yield title,clip,state
 
 
 async def inspect_queue(page,cfg):
     global NEXT
-    if time.monotonic()<NEXT:
+    if time.monotonic() < NEXT:
         return
     NEXT = time.monotonic()+180
-    pending = []
-    for job in (HOME/'queue').glob('*.json'):
-        data = read(job)
-        item = plan(job,data,cfg)
-        if item:
-            pending.append((job,data,*item))
-    if not pending:
+    jobs = list((HOME/'queue').glob('*.json'))
+    wanted = {title for job in jobs for title,_,_ in pending_clips(job,read(job),cfg)}
+    if not wanted:
         return
     if not await check_account(page,cfg['account']):
         print('无法核对账号，暂停清理',flush=True)
         return
-    wanted = {title for _,_,_,receipts in pending for title in receipts}
-    rows,scope = await cards(page,wanted)
-    for job,data,files,receipts in pending:
-        # Require two separate successful checks before touching local media.
-        marker = HOME/'auto-results'/job.stem/'approved'
-        if not all(confirmed(rows,title,state) for title,state in receipts.items()):
-            marker.unlink(missing_ok=True)
-            continue
-        if not marker.exists() or read(marker)!=receipts:
-            write(marker,receipts)
-            continue
-        recycle(job,data,cfg,files)
+    rows,_ = await cards(page,wanted)
+    for job in jobs:
+        data = read(job)
+        for title,clip,state in pending_clips(job,data,cfg):
+            if title not in wanted:
+                continue
+            marker = HOME/'auto-results'/job.stem/'approved-clips'/(clip.name+'.json')
+            if not confirmed(rows,title,state):
+                marker.unlink(missing_ok=True)
+                continue
+            if not marker.exists() or read(marker) != state:
+                write(marker,state)
+                continue
+            if (not current(job,data,cfg) or not unchanged(clip,state['identity'])
+                    or read(HOME/'auto-results'/job.stem/(clip.name+'.json')) != state):
+                continue
+            trash([clip])
+            data.setdefault('clips_recycled',{})[title] = time.time()
+            if set(data['clips_recycled']) == set(pairs(data,cfg)):
+                data.update(status='trashed',recycled=time.time())
+            write(job,data)
+            print('审核通过，切片已移入废纸篓',title,flush=True)
