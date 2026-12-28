@@ -45,7 +45,36 @@ def event(room, platform, payload, *args):
         print('剪辑事件保存失败', type(exc).__name__, flush=True)
 
 
+def space_paused(free, configured, paused):
+    # Preserve room for one 30-minute remux and clipping work space.
+    return free < max(8, configured) + (2 if paused else 0)
+
+
 def instrument(text):
+    # Let the editor remux one closed TS at a time, never a thread per segment.
+    setting = next(line for line in text.splitlines() if line.startswith('    converts_to_mp4 ='))
+    text = text.replace(setting,setting+" and video_save_type.upper() != 'TS'")
+    # A space stop must keep the room polling loop alive, unlike removal.
+    stop = "            process.wait()\n            return True"
+    if text.count(stop) != 1:
+        raise RuntimeError('无法定位录制停止处理')
+    text = text.replace(stop, "            process.wait()\n            return record_url in url_comments")
+    start = text.index("    if utils.check_disk_capacity(check_path, show=first_run) < disk_space_limit:")
+    end = text.index("    def contains_url(",start)
+    if 'sys.exit(-1)' not in text[start:end]:
+        raise RuntimeError('磁盘保护逻辑版本不匹配')
+    text = text[:start]+'''    exit_recording = _space_paused(utils.check_disk_capacity(check_path, show=first_run),
+                                     disk_space_limit, exit_recording)
+
+'''+text[end:]
+    live = '                            content = f"\\r{record_name} 正在直播中..."'
+    if text.count(live)!=1:
+        raise RuntimeError('无法定位开播检查')
+    text = text.replace(live, '''                            if exit_recording:
+                                time.sleep(10)
+                                continue
+'''+live)
+
     for marker, call in [
         ("if port_info['is_live'] is False:", "_studio(record_url,platform,locals().get('json_data'))"),
         ("recording.add(record_name)", "_studio(record_url,platform,locals().get('json_data'),full_path,anchor_name)")]:
@@ -60,19 +89,21 @@ def instrument(text):
     line = 'print(f"当前时间: {now}")'
     if text.count(line)!=1:
         raise RuntimeError("无法定位终端状态栏")
-    text = text.replace(line,line+'\n            _studio_status(recording)')
+    text = text.replace(line,line+'\n            _studio_status(recording, exit_recording)')
     # Preserve the user's raw TS even if an older configuration requests removal.
     setting = next(line for line in text.splitlines() if line.strip().startswith('delete_origin_file ='))
     text = text.replace(setting,'    delete_origin_file = False')
     return compile(text, str(REC/'main.py'), 'exec')
 
 
-def status(recording):
+def status(recording, paused=False):
+    if paused:
+        print("磁盘空间不足，暂停录制，释放空间后自动恢复")
     try:
         jobs = [read(p) for p in (HOME/'queue').glob('*.json')]
         print(f'下播自动剪辑已开启 | 录制中 {len(recording)} | ' + ' | '.join(
             label+str(sum(data['status']==key for data in jobs))
-            for key,label in [('waiting','等待转码 '),('editing','剪辑中 '),('review','待审核 '),('error','失败 ')]))
+            for key,label in [('waiting','等待转码 '),('space','等待磁盘空间 '),('editing','剪辑中 '),('review','待审核 '),('error','失败 ')]))
         for job in jobs:
             if job['status']=='error':
                 print(job['id'],job['error'][:90])
@@ -116,7 +147,7 @@ def run():
     os.chdir(REC)
     sys.path.insert(0, str(REC))
     sys.argv = [str(main)]
-    env = dict(__name__='__main__', __file__=str(main), _studio=event, _studio_status=status)
+    env = dict(__name__='__main__', __file__=str(main), _studio=event, _studio_status=status, _space_paused=space_paused)
     try:
         exec(code, env)
     finally:

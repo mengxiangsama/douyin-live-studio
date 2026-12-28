@@ -27,10 +27,10 @@ def tool(name, *args, writing=False, env=None):
     return doc
 
 
-def render(src, dest, span=None, subtitles=True, corrected=None):
+def render(src, dest, span=None, subtitles=True, corrected=None, original=None):
     src = Path(src).resolve()
     auto = dest is None
-    folder = src.parent/'切片' if auto else Path(dest).resolve().parent
+    folder = (original or src).parent/'切片' if auto else Path(dest).resolve().parent
     folder.mkdir(parents=True,exist_ok=True)
     probe = tool('probe',src)
     duration = probe['duration']
@@ -57,7 +57,17 @@ def render(src, dest, span=None, subtitles=True, corrected=None):
         if not 0 <= start < end <= duration+.001 or not 29.999<=end-start<=90.001:
             raise ValueError('请指定原片内 30 到 90 秒的片段')
         if auto:
-            dest = folder/(title_for(rows,hook)+'.mp4')
+            title = title_for(rows,hook,folder)
+            if not title:
+                # Keep the cut for review, never publish a placeholder or an ASR fragment.
+                title = '对白待复核'
+                for candidate in ['对白待复核','对话待复核','片段待复核','现场待复核','直播待复核','对白待校对','对话待校对','片段待校对']:
+                    if not any((folder/(candidate+ext)).exists() for ext in ('.mp4','.png','.ass','.json')):
+                        title = candidate
+                        break
+                else:
+                    return {'skipped':'标题无法确认，请人工复核'}
+            dest = folder/(title+'.mp4')
         dest = Path(dest).absolute()
         if dest.exists() or dest.is_symlink() or dest.suffix!='.mp4' or dest==src:
             raise ValueError('文件名冲突，请手动指定新的标题')
@@ -93,11 +103,13 @@ def render(src, dest, span=None, subtitles=True, corrected=None):
             raise RuntimeError('竖屏参数或时长异常')
         sheet = dest.with_suffix('.png')
         tool('look',video,'--tiles','3x2','--width','720','-o',tmp/'sheet.png')
-        result = dict(source=str(src),start=start,end=end,file=str(dest),sheet=str(sheet),
+        result = dict(source=str(original or src),start=start,end=end,file=str(dest),sheet=str(sheet),
                     duration=info['duration'],windows=windows,warnings=check['warnings'],identity=identity(video),status='待复核',
                     uncertain=sum(r['confidence']<.78 for r in rows),
                     review_ranges=[[round(r['a']-start,2),round(r['b']-start,2)]
                                    for r in rows if r['confidence']<.78] if span is None else [])
+        if auto:
+            result['checked_title'] = None if title.endswith(('待复核','待校对')) else title
         write(dest.with_suffix('.json'),result)
         if subtitles:
             os.link(script,dest.with_suffix('.ass'))
@@ -122,6 +134,22 @@ def discover(data):
     return sorted({p.with_suffix('.mp4') if p.with_suffix('.mp4').is_file() else p for p in files})
 
 
+def enough_space(src):
+    # Include MP4 overhead, decoded audio, render intermediates and reserve.
+    return shutil.disk_usage(src.parent).free >= src.stat().st_size * 1.1 + 4 * 1024**3
+
+
+def render_segment(src, signature):
+    if src.suffix != '.ts':
+        return render(src,None)
+    with tempfile.TemporaryDirectory(prefix='.studio-remux-',dir=src.parent) as tmp:
+        temp = Path(tmp)/'segment.mp4'
+        tool('export',src,'--preset','copy','-o',temp,writing=True)
+        if identity(src)!=signature:
+            raise RuntimeError('TS 仍在变化，保留原片')
+        return render(temp,None,original=src)
+
+
 def process(job, data):
     if data['status']=='waiting':
         sources = discover(data)
@@ -133,10 +161,6 @@ def process(job, data):
             write(job,data)
             return
         if time.time()-data['stable'] < 15:
-            return
-        if any(f.suffix=='.ts' for f in sources):
-            if time.time()-data['ended']>3600:
-                raise RuntimeError('等待 TS 转 MP4 超时，保留原文件')
             return
         if sys.platform=='darwin':
             # A stalled writer may not change file size during the stability window.
@@ -169,7 +193,24 @@ def process(job, data):
                 data['results'][raw]=item
                 break
         else:
-            data['results'][raw]=render(src,None)
+            if src.suffix=='.ts':
+                if not enough_space(src):
+                    if data['status']!='space':
+                        data.update(status='space')
+                        write(job,data)
+                    return
+                if data['status']=='space':
+                    data.update(status='editing')
+                    write(job,data)
+            try:
+                data['results'][raw]=render_segment(src,signature)
+            except (OSError,RuntimeError) as exc:
+                if src.suffix!='.ts' or (enough_space(src) and 'No space left' not in str(exc)
+                                         and getattr(exc,'errno',None)!=28):
+                    raise
+                data.update(status='space')
+                write(job,data)
+                return
         write(job,data)
     data.update(status='review')
     write(job,data)
@@ -179,10 +220,11 @@ def worker():
     guard = (HOME/'editor.lock').open('a+')
     fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
     os.nice(8)
+    retry_cleanup = 0
     while True:
         for job in sorted((HOME/'queue').glob('*.json')):
             data = read(job)
-            if data['status'] not in ('waiting','editing'):
+            if data['status'] not in ('waiting','editing','space'):
                 continue
             try:
                 process(job,data)
@@ -190,4 +232,16 @@ def worker():
                 data.update(status='error',error=str(exc)[:500])
                 write(job,data)
             print(job.stem,data['status'],flush=True)
+        # A posting pause must not suspend local recording cleanup.
+        if time.monotonic() >= retry_cleanup:
+            try:
+                import asyncio
+                from cleanup import clean_sources
+                config = HOME/'auto.json'
+                cfg = read(config) if config.is_file() else {}
+                if cfg.get('mode') == 'paused' and cfg.get('cleanup'):
+                    asyncio.run(clean_sources(cfg))
+            except Exception as exc:
+                print('原片清理暂缓',type(exc).__name__,flush=True)
+            retry_cleanup = time.monotonic()+30
         time.sleep(5)

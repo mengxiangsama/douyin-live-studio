@@ -60,6 +60,13 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
             await cleanup.clean_sources(self.cfg)
             return move
 
+    async def test_paused_posting_keeps_verified_source_cleanup(self):
+        self.cfg.update(mode='paused')
+        write(self.home/'auto.json',self.cfg)
+        self.assertEqual((await self.sources()).call_count,4)
+        self.assertEqual([f.exists() for f in self.files],[True,False,False]*2)
+        self.assertTrue(self.skipped.exists())
+
     async def test_before_post_and_restart(self):
         import operations
         for p in (self.home/'auto-results'/'abc').glob('*.json'):
@@ -178,6 +185,17 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 cleanup.validate(self.files[0],35)
             run.assert_called_once()
+
+    def test_full_tagged_title(self):
+        from topics import display_title
+        title = '测试 标题'
+        displayed = display_title(title,['测试','切片'],('示例(游戏)','demo'))
+        state = dict(submitted=100,posted=103,display_title=displayed)
+        card = dict(title='测试 标题 #测试 #切片 @示例（游戏）',stamp=100,passed=True)
+        self.assertTrue(cleanup.confirmed([card],title,state))
+        self.assertFalse(cleanup.confirmed([dict(card,title=card['title']+'其他')],title,state))
+        self.assertFalse(cleanup.confirmed([card,dict(card,title=title)],title,state))
+        self.assertFalse(cleanup.confirmed([dict(card,passed=False)],title,state))
 
     def test_review(self):
         for text in ['审核中','未通过','已下架','申诉中','违规','发布失败']:

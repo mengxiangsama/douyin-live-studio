@@ -31,7 +31,7 @@ class Ops(unittest.IsolatedAsyncioTestCase):
         clip.write_bytes(name.encode())
         clip.with_suffix('.ass').write_text(''.join(
             f'Dialogue: 0,0,1,Main,,0,0,0,,{name}台词{i}\n' for i in range(lines)))
-        row = dict(source=str(raw),file=str(clip),duration=40,identity=identity(clip))
+        row = dict(source=str(raw),file=str(clip),checked_title=name,duration=40,identity=identity(clip))
         write(self.home/'queue'/(name+'.json'),dict(ended=10,status='review',results={str(raw):row}))
         return clip
 
@@ -45,6 +45,59 @@ class Ops(unittest.IsolatedAsyncioTestCase):
         four = [dict(submitted=self.day.timestamp()-7200)]*4
         self.assertIsNone(ops.window(self.day,ops.DEFAULT,four))
         self.assertEqual(ops.window(self.day+timedelta(days=1),ops.DEFAULT,four),'12:00')
+
+    @patch('operations.frames',return_value=[1]*6)
+    async def test_immediate_inclusive_and_once(self,_):
+        self.job('即时测试')
+        write(self.home/'schedule.json',dict(immediate=True,threshold=85,late_threshold=85))
+        now = self.day.replace(hour=23,minute=57)
+        item,_ = next(ops.candidates(self.home,self.cfg))
+        feature = ops.feature(self.home,item)
+        send = AsyncMock(return_value='已提交，审核中')
+        with patch('operations.feature',return_value=dict(feature,score=84)):
+            self.assertIsNone(ops.choose(self.home,self.cfg,now))
+        with patch('operations.feature',return_value=dict(feature,score=85)), \
+             patch('operations.local',return_value=now),patch('operations.daily',AsyncMock()):
+            await autopost.tick(None,None,send)
+            await autopost.tick(None,None,send)
+        send.assert_awaited_once()
+        self.assertIn('≥ 85',ops.command(self.home,'status'))
+
+    @patch('operations.frames',return_value=[1]*6)
+    def test_immediate_guards(self,_):
+        clip = self.job('怎么笑了')
+        write(self.home/'schedule.json',dict(immediate=True,threshold=85,late_threshold=85,limit=1))
+        with patch('operations.receipts',return_value=[dict(submitted=self.day.timestamp())]):
+            self.assertIsNone(ops.choose(self.home,self.cfg,self.day))
+        state,req = ops.choose(self.home,self.cfg,self.day)
+        write(Path(req['slot']),{'title':clip.stem})
+        with self.assertRaises(ValueError):
+            ops.choose(self.home,self.cfg,self.day)
+        job=self.home/'queue'/'怎么笑了.json'
+        write(job,dict(read(job),status='editing'))
+        self.assertIsNone(ops.choose(self.home,self.cfg,self.day))
+
+    @patch('operations.frames',return_value=[1]*6)
+    def test_title_guard(self,_):
+        self.job('怎么笑了')
+        write(self.home/'schedule.json',dict(immediate=True,threshold=85,late_threshold=85))
+        job = self.home/'queue'/'怎么笑了.json'
+        data = read(job)
+        row = next(iter(data['results'].values()))
+        for wrong in [None, '其他']:
+            row['checked_title'] = wrong
+            write(job,data)
+            self.assertIsNone(ops.choose(self.home,self.cfg,self.day))
+            self.assertEqual(read(self.folder/'ranking.json')[0]['reason'],'标题待复核')
+
+    @patch('operations.frames',return_value=[1]*6)
+    def test_missing_clip_does_not_block_new_session(self,_):
+        write(self.home/'schedule.json',dict(immediate=True,threshold=85,late_threshold=85))
+        self.job('旧片').unlink()
+        self.job('怎么笑了')
+        self.assertEqual(ops.choose(self.home,self.cfg,self.day)[1]['title'],'怎么笑了')
+        with patch('operations.receipts',return_value=[dict(submitted=self.day.timestamp())]*4):
+            self.assertIsNone(ops.choose(self.home,self.cfg,self.day))
 
     def test_repeat(self):
         a = dict(title='A',visual=list(range(6)),text='这是测试内容不重复的文本片段测试至少十五个字符',digest='a',duration=36)
@@ -90,6 +143,14 @@ class Ops(unittest.IsolatedAsyncioTestCase):
         with patch('operations.choose',return_value=None),patch('operations.daily',side_effect=PermissionError('需要验证')):
             await autopost.tick(None,None,AsyncMock())
         self.assertEqual(read(self.conf)['mode'],'paused')
+
+    async def test_delayed_listing(self):
+        row = dict(title='作品 #老四',passed=True,stamp=1000)
+        with patch('publisher.asyncio.sleep',AsyncMock()), patch('publisher.check_account',AsyncMock(return_value=True)) as check, patch('cleanup.cards',AsyncMock(side_effect=[([],''),([row],'已发布')])) as cards:
+            self.assertEqual(await publisher.recheck_pending(None,'demo','作品','作品 #老四',1000,1020),'listed')
+            check.return_value = False
+            self.assertEqual(await publisher.recheck_pending(None,'demo','作品','作品 #老四',1000,1020),'pending')
+            self.assertEqual(cards.await_count,2)
 
     async def test_exact_card(self):
         page = Mock(url=publisher.MANAGE)

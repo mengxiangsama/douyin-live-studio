@@ -1,6 +1,7 @@
 """Consume only new recorder jobs, serialized with the manual publishing tab."""
 import asyncio
 import operations
+import topics
 import re
 import time
 from pathlib import Path
@@ -53,6 +54,8 @@ def next_clip(cfg):
             if not item.get('file') or item.get('skipped') or item.get('source')!=raw:
                 continue
             path = Path(item['file'])
+            if 'checked_title' in item and item['checked_title'] != path.stem:
+                continue
             if path.parent!=Path(raw).parent/'切片' or path.suffix!='.mp4':
                 continue
             state = HOME/'auto-results'/job.stem/(path.name+'.json')
@@ -96,9 +99,10 @@ async def tick(page,uploader,publish):
         submitted = time.time()
         if scheduled:
             write(Path(req['slot']),dict(title=req['title'],time=submitted))
+        display = topics.display_title(req['title'],*topics.metadata(HOME,Path(req['file']),True))
         msg = await publish(page,req,uploader)
         if msg.startswith('已提交'):
-            write(state,dict(result=msg,account=cfg['account'],posted=time.time(),
+            write(state,dict(result=msg,display_title=display,account=cfg['account'],posted=time.time(),
                              identity=req['identity'],submitted=submitted,feature=req.get('feature',{})))
             print(req['title'],msg,flush=True)
             return

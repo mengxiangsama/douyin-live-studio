@@ -12,14 +12,14 @@ from common import identity, read, write
 
 ZONE = ZoneInfo('Asia/Shanghai')
 TIMES = ('12:00', '18:00', '20:30', '22:30')
-DEFAULT = dict(slots=list(TIMES), limit=4, threshold=65, late_threshold=80, window=20)
+DEFAULT = dict(slots=list(TIMES), limit=4, threshold=65, late_threshold=80, window=20, immediate=False)
 
 
 def settings(home):
     path = home/'schedule.json'
     opts = {**DEFAULT, **(read(path) if path.exists() else {})}
     slots = opts['slots']
-    if not (isinstance(slots,list) and 1<=len(slots)<=4 and sorted(set(slots))==slots
+    if not (type(opts['immediate']) is bool and isinstance(slots,list) and 1<=len(slots)<=4 and sorted(set(slots))==slots
             and all(re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',s) for s in slots)
             and all(type(opts[k]) is int for k in ('limit','window','threshold','late_threshold'))
             and 1<=opts['limit']<=4 and 1<=opts['window']<=30
@@ -148,9 +148,16 @@ def rank(home,cfg,history,cutoff,slot=None):
     d = folder(home,cfg)
     feedback = read(d/'feedback.json') if (d/'feedback.json').exists() else {}
     past = [r['feature'] for r in history if r.get('feature')]
+    require_title = settings(home)['immediate']
     ranked = []
     for item,state in candidates(home,cfg):
-        f = feature(home,item)
+        try:
+            f = feature(home,item)
+        except FileNotFoundError:
+            # A manually removed clip must not block unrelated recordings.
+            if not Path(item['file']).exists():
+                continue
+            raise
         score = min(100,f['score'] + feedback.get(f['kind'],0) + feedback.get(f['anchor'],0))
         if slot and score>=cutoff:
             score = min(100,score+feedback.get(slot+' '+f['kind'],0))
@@ -161,6 +168,8 @@ def rank(home,cfg,history,cutoff,slot=None):
         path = Path(item['file'])
         if (home/'posts'/(f['digest']+'.json')).exists() or any(duplicate(f,b) for b in past):
             reason = '重复或已锁定'
+        elif (require_title or 'checked_title' in item) and item.get('checked_title') != path.stem:
+            reason = '标题待复核'
         elif not 30<=f['duration']<=90 or f['lines']<4 or score<cutoff:
             reason = '待复核'
         else:
@@ -170,13 +179,24 @@ def rank(home,cfg,history,cutoff,slot=None):
                 best = state,dict(file=str(path),title=path.stem,desc='',submit=True,
                                   account=cfg['account'],auto=cfg,identity=item['identity'],feature=f)
         report.append(dict(title=f['title'],score=score,reason=reason))
-    write(d/'ranking.json',report)
+    if not (d/'ranking.json').exists() or read(d/'ranking.json') != report:
+        write(d/'ranking.json',report)
     return best
 
 
 def choose(home,cfg,now):
     opts = settings(home)
     history = list(receipts(home,cfg))
+    if opts['immediate']:
+        if sum(local(r['submitted']).date()==now.date() for r in history) >= opts['limit']:
+            return None
+        best = rank(home,cfg,history,opts['threshold'])
+        if best:
+            slot = folder(home,cfg)/'immediate'/(best[1]['feature']['digest']+'.json')
+            if slot.exists():
+                raise ValueError('检测到未完成的即时投稿，请先核对投稿结果')
+            best[1]['slot'] = str(slot)
+        return best
     label = window(now,opts,history)
     if not label:
         return None
@@ -365,6 +385,8 @@ def command(home,action,path=None):
     count = sum(local(r['submitted']).date()==now.date() for r in history)
     lines = ['排期'+('开启' if cfg.get('operations') else '关闭')+'，自动发布 '+cfg['mode'],
              f"今日工作台已提交 {count} 条，每日上限 {opts['limit']} 条",'北京时间 '+' / '.join(opts['slots'])]
+    if opts['immediate']:
+        lines[-1] = f"下播剪辑完成即发，评分 ≥ {opts['threshold']} 分"
     if action=='queue':
         rank(home,cfg,history,opts['threshold'])
         lines.extend(f"{r['score']} 分  {r['reason']}  {r['title']}" for r in read(d/'ranking.json'))

@@ -1,4 +1,4 @@
-"""Conservative dialogue selection. All generated clips require human review."""
+"""Dialogue selection and conservative title generation."""
 import json
 import collections
 import wave
@@ -142,12 +142,68 @@ def clean(text):
     return re.sub(r'[\\{}\r\n]', '', text).strip()
 
 
-def title_for(rows,hook):
-    for row in [hook]+sorted(rows,key=lambda r:r['confidence'],reverse=True):
-        text = re.sub(r'[/:"*?<>|\[\]()]','',clean(row['text'])).strip(' .，。')
-        if 4<=len(text)<=16 and row['confidence']>=.78 and not LAUGH.fullmatch(text):
-            return text
-    return '直播现场的意外反应'
+# Editorial copy only. ASR text can trigger a title, never supply a name or fragment.
+SUBJECTS = (
+    ('灵敏度', '灵敏度'), ('火锅|辣锅|海底捞', '火锅'), ('猪脑', '猪脑'),
+    ('组合', '组合名'), ('跳舞', '跳舞'), ('唱歌', '唱歌'), ('偷看', '偷看'),
+    ('打赌|赌注', '打赌'), ('惩罚', '惩罚'), ('零分', '零分'), ('打分|评分', '打分'),
+    ('提问|问问题|几个问题|个问题', '提问'), ('比赛|还比吗', '比赛'), ('队友', '队友'),
+    ('狙击|打狙', '打狙'), ('单挑', '单挑'), ('排位', '排位'), ('走位', '走位'),
+    ('枪法', '枪法'), ('爆头', '爆头'), ('复活', '复活'), ('连麦', '连麦'),
+    ('礼物', '礼物'), ('外卖', '外卖'), ('吃饭', '吃饭'), ('奶茶', '奶茶'),
+    ('手机', '手机'), ('耳机', '耳机'), ('鼠标', '鼠标'), ('键盘', '键盘'),
+    ('工资', '工资'), ('房租', '房租'), ('相亲', '相亲'), ('结婚', '结婚'),
+    ('表白', '表白'), ('前任', '前任'), ('道歉', '道歉'), ('请客', '请客'),
+    ('粉丝', '粉丝'), ('弹幕', '弹幕'), ('直播间', '直播间'),
+)
+
+
+def title_options(rows):
+    strong = [r for r in rows if r['confidence'] >= .88]
+    lines = [r['text'] for r in strong]
+    text = ' '.join(lines)
+    subjects = []
+    for line in lines:
+        for pattern,word in SUBJECTS:
+            if word not in subjects and re.search(pattern,line):
+                subjects.append(word)
+    if '灵敏度' in text and '忘了' in text and '辣锅' in text:
+        yield '忘了调灵敏度，锅底倒是选好了'
+    if '组合' in text and '零分' in text:
+        yield '组合名刚想好，怎么就零分了？'
+    if '还比吗' in text and '零分' in text:
+        yield '接着比，还是直接零分？'
+    if '跳舞' in text and '偷看' in text:
+        yield '说好跳舞，谁在偷看？'
+    if len(subjects)>1:
+        yield f'怎么从{subjects[0]}聊到{subjects[-1]}了？'
+    laugh = any(LAUGH.search(r['text']) or 'Laughter' in r.get('event','') for r in strong)
+    question = any(HOOK.search(line) for line in lines)
+    if subjects:
+        word = subjects[0]
+        if laugh:
+            yield f'聊到{word}，怎么就笑了？'
+        if question:
+            yield f'说起{word}，这题你怎么答？'
+        yield f'聊到{word}，你怎么看？'
+    if question and laugh:
+        yield '这问题一出，谁能忍住不笑？'
+        yield '好好答题，怎么还笑场了？'
+    if laugh:
+        yield '哪句话让你没忍住笑了？'
+    if '真的假的' in text:
+        yield '这话到底是真是假？'
+    if '我赢了' in text:
+        yield '这一轮到底算谁赢？'
+
+
+def title_for(rows,hook,folder=None):
+    for title in title_options(rows):
+        if len(title)>16:
+            continue
+        if folder is None or not any((folder/(title+ext)).exists() for ext in ('.mp4','.png','.ass','.json')):
+            return title
+    return None
 
 
 def ass_text(title,rows,start,end,landscape=True):

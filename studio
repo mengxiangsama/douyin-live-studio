@@ -9,6 +9,9 @@ if [ -z "${SAU:-}" ] && [ -x "$STUDIO_HOME/vendor/uploader/.runtime/bin/python" 
   export SAU="$STUDIO_HOME/vendor/uploader"
 fi
 export SAU="${SAU:-$PWD/../social-auto-upload}"
+if [ -z "${RECORDER:-}" ] && [ -x "$STUDIO_HOME/vendor/recorder/.venv/bin/python" ] && [ -f "$STUDIO_HOME/vendor/recorder/main.py" ]; then
+  export RECORDER="$STUDIO_HOME/vendor/recorder"
+fi
 export RECORDER="${RECORDER:-$PWD/../outputs/DouyinLiveRecorder}"
 if [ -d "$STUDIO_HOME/vendor/recorder" ] && [ ! -f "$RECORDER/main.py" ]; then export RECORDER="$STUDIO_HOME/vendor/recorder"; fi
 if [ -d "$STUDIO_HOME/vendor/uploader" ] && [ ! -f "$SAU/sau_cli.py" ]; then export SAU="$STUDIO_HOME/vendor/uploader"; fi

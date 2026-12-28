@@ -105,6 +105,18 @@ class Cases(unittest.TestCase):
             msg=asyncio.run(publisher.publish(None,req,None))
             self.assertIn('阻止重复投稿',msg)
 
+    def test_context_titles(self):
+        from highlights import title_for
+        def rows(*phrases):
+            return [dict(text=t,confidence=.96) for t in phrases]
+        for t in ['珍姐来什么','咱俩重新问谁问来','为啥你他妈最是你跟纯真最是两']:
+            self.assertIsNone(title_for(rows(t),None))
+        clip = rows('灵敏度设置没啊','忘了','必须放辣锅')
+        self.assertEqual(title_for(clip,None),'忘了调灵敏度，锅底倒是选好了')
+        self.assertIsNone(title_for([dict(text='跳舞',confidence=.3)],None))
+        turn = rows('珍姐要跳舞了','有人偷看')
+        self.assertEqual(title_for(turn,None),'说好跳舞，谁在偷看？')
+
     def test_account(self):
         self.assertTrue(publisher.account_matches('抖音号：test.1','test.1'))
         self.assertFalse(publisher.account_matches('抖音号：test.11','test.1'))

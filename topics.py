@@ -10,6 +10,12 @@ def norm(s):
     return unicodedata.normalize('NFKC', s).strip().casefold()
 
 
+def display_title(title, tags, target):
+    if not target:
+        return title
+    return ' '.join([title, *('#'+tag for tag in tags), '@'+target[0]])
+
+
 def metadata(home, path, automatic):
     config = home / 'topics.json'
     if not automatic or path.parent.name != '切片' or not config.exists():

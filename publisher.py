@@ -69,12 +69,13 @@ async def check_account(page,expected):
     return False
 
 
-async def manage_result(page,title,submitted):
+async def manage_result(page,title,submitted,display=None):
     from cleanup import CARD, cards, confirmed
+    display = display or title
     for _ in range(12):
-        matches = await page.locator(CARD).evaluate_all("""(els,title)=>els.filter(e=>
-          e.querySelector('[class*="creator-work-card__title"]')?.innerText.trim()===title
-        ).map(e=>e.innerText)""",title)
+        matches = await page.locator(CARD).evaluate_all("""(els,names)=>els.filter(e=>
+          names.includes(e.querySelector('[class*="creator-work-card__title"]')?.innerText.trim().normalize('NFKC').toLowerCase())
+        ).map(e=>e.innerText)""",[topics.norm(title),topics.norm(display)])
         if len(matches)>1:
             return 'pending'
         if matches:
@@ -86,7 +87,21 @@ async def manage_result(page,title,submitted):
         await asyncio.sleep(1)
     if page.url.startswith(MANAGE):
         entries,_ = await cards(page,{title})
-        if confirmed(entries,title,dict(submitted=submitted,posted=time.time())):
+        if confirmed(entries,title,dict(submitted=submitted,posted=time.time(),display_title=display)):
+            return 'listed'
+    return 'pending'
+
+
+async def recheck_pending(page, account, title, display, submitted, posted):
+    # Some posts appear only after moderation. Never click submit on a retry.
+    from cleanup import cards, confirmed
+    state = dict(submitted=submitted,posted=posted,display_title=display)
+    for delay in (30, 60, 120):
+        await asyncio.sleep(delay)
+        if not await check_account(page,account):
+            return 'pending'
+        entries,_ = await cards(page,{display})
+        if confirmed(entries,title,state):
             return 'listed'
     return 'pending'
 
@@ -101,12 +116,19 @@ async def publish(page,req,uploader):
         return '已阻止重复投稿，记录为 '+read(ledger)['status']+'，请核对作品管理页'
     if not await check_account(page,req.get('account')):
         return '无法匹配创作者首页的抖音号，已暂停。请查看登录账号。'
+    from cleanup import CARD
     await page.goto(MANAGE,wait_until='domcontentloaded',timeout=90000)
     for _ in range(45):
         body = await page.locator('body').inner_text()
         if title in body:
             return '同名作品已存在，已阻止重复投稿'
-        if any(k in body for k in ('编辑作品','暂无作品','还没有发布作品')):
+        if await page.locator(CARD).count():
+            titles = await page.locator(CARD+' [class*="creator-work-card__title"]').all_inner_texts()
+            if title in [t.strip() for t in titles]:
+                return '同名作品已存在，已阻止重复投稿'
+            if titles and all(t.strip() for t in titles) and len(titles)==await page.locator(CARD).count():
+                break
+        elif any(k in body for k in ('编辑作品','暂无作品','还没有发布作品')):
             break
         await asyncio.sleep(1)
     else:
@@ -156,7 +178,10 @@ async def publish(page,req,uploader):
             await button.click()
         for i in range(600):
             if page.url.startswith(MANAGE):
-                state=await manage_result(page,title,submitted)
+                state=await manage_result(page,title,submitted,topics.display_title(title,tags,target))
+                if state == 'pending' and req.get('auto'):
+                    state = await recheck_pending(page, req['account'], title,
+                        topics.display_title(title,tags,target), submitted, time.time())
                 write(ledger,dict(status=state,title=title))
                 return {'listed':'已提交，作品列表已找到','reviewing':'已提交，审核中',
                         'rejected':'平台未通过，请核对作品页','pending':'状态待确认，已锁定投稿'}[state]

@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from topics import norm
 from common import HOME, read, write, identity
 from publisher import MANAGE, check_account
 
@@ -79,7 +80,9 @@ async def cards(page, wanted=None):
 
 
 def confirmed(rows,title,state):
-    matches = [r for r in rows if r['title']==title]
+    # Accept exactly the submitted title or its complete known topic/mention suffix.
+    expected = {norm(title), norm(state.get('display_title') or title)}
+    matches = [r for r in rows if norm(r['title']) in expected]
     if len(matches)!=1:
         return False
     r = matches[0]
@@ -88,7 +91,7 @@ def confirmed(rows,title,state):
 
 def pairs(data, cfg):
     """Only finalized recorder jobs with unambiguous one-to-one provenance."""
-    if (not cfg.get('cleanup') or cfg.get('mode') != 'on' or not cfg.get('account')
+    if (not cfg.get('cleanup') or cfg.get('mode') not in ('on','paused') or not cfg.get('account')
             or data.get('status') != 'review' or data['ended'] < cfg['since']
             or set(data['results']) != set(data['snapshot'])):
         return {}
@@ -100,10 +103,12 @@ def pairs(data, cfg):
         if (item.get('source') != raw or src.parent.parent != ROOT or
                 not any(str(src.parent) == part['folder'] and src.name.startswith(part['anchor']+'_')
                         for part in data['sources']) or clip.parent != src.parent/'切片'
-                or clip.suffix != '.mp4' or src.suffix != '.mp4' or clip.stem in result):
+                or clip.suffix != '.mp4' or src.suffix not in ('.mp4','.ts') or clip.stem in result):
             return {}
         originals = {src: data['snapshot'][raw]}
         ts = src.with_suffix('.ts')
+        if src.suffix == '.ts' and data.get('originals',{}).get(raw) != data['snapshot'][raw]:
+            return {}
         if str(ts) in data.get('originals', {}):
             originals[ts] = data['originals'][str(ts)]
         result[clip.stem] = (clip, item, originals)
@@ -193,7 +198,9 @@ async def source_worker(stop):
         try:
             config = HOME/'auto.json'
             if config.is_file():
-                await clean_sources(read(config))
+                cfg = read(config)
+                if cfg.get('mode') == 'on':
+                    await clean_sources(cfg)
         except Exception as exc:
             print('原片清理暂缓',type(exc).__name__,flush=True)
         await asyncio.sleep(30)
