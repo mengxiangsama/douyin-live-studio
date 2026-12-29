@@ -9,6 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
+from reconnect import Reconnect, logger_for
 from common import HOME, REC, ROOT, read, write
 
 lock = threading.Lock()
@@ -54,11 +55,35 @@ def instrument(text):
     # Let the editor remux one closed TS at a time, never a thread per segment.
     setting = next(line for line in text.splitlines() if line.startswith('    converts_to_mp4 ='))
     text = text.replace(setting,setting+" and video_save_type.upper() != 'TS'")
-    # A space stop must keep the room polling loop alive, unlike removal.
-    stop = "            process.wait()\n            return True"
-    if text.count(stop) != 1:
-        raise RuntimeError('无法定位录制停止处理')
-    text = text.replace(stop, "            process.wait()\n            return record_url in url_comments")
+    # Preserve upstream post-processing, but own the Douyin TS process lifetime.
+    a = text.index('    process = subprocess.Popen(', text.index('def check_subprocess('))
+    b = text.index('    subs_file_path =',a)
+    spawn = text[a:b]
+    if 'ffmpeg_command, stdin=subprocess.PIPE' not in spawn:
+        raise RuntimeError('无法定位录制进程')
+    text = text[:a]+"""    if save_type == 'TS' and 'douyin.com/' in record_url:
+        try:
+            process = _retry.record(record_url,ffmpeg_command,
+                lambda: 'removed' if record_url in url_comments else
+                        'disk_pause' if exit_recording else None)
+        finally:
+            recording.discard(record_name)
+        if record_url in url_comments or exit_recording:
+            clear_record_info(record_name,record_url)
+            return record_url in url_comments
+    else:
+"""+''.join('    '+line if line.strip() else line for line in spawn.splitlines(True))+text[b:]
+    lookup = "                    if not port_info.get(\"anchor_name\", ''):"
+    if text.count(lookup)!=1:
+        raise RuntimeError('无法定位房间状态检查')
+    text = text.replace(lookup,lookup+"""
+                        if platform == '抖音直播':
+                            _retry.note(record_url,'lookup_failed')""")
+    wait = '                while x:'
+    if text.count(wait)!=1:
+        raise RuntimeError('无法定位重连等待')
+    text = text.replace(wait,"""                x = _retry.delay(record_url,x,exit_recording or record_url in url_comments)
+"""+wait)
     start = text.index("    if utils.check_disk_capacity(check_path, show=first_run) < disk_space_limit:")
     end = text.index("    def contains_url(",start)
     if 'sys.exit(-1)' not in text[start:end]:
@@ -147,7 +172,13 @@ def run():
     os.chdir(REC)
     sys.path.insert(0, str(REC))
     sys.argv = [str(main)]
-    env = dict(__name__='__main__', __file__=str(main), _studio=event, _studio_status=status, _space_paused=space_paused)
+    retry = Reconnect(logger_for(HOME))
+    def observe(room, platform, payload, *args):
+        if platform=='抖音直播' and not args and isinstance(payload,dict) and payload.get('status')==4:
+            retry.offline(room)
+        event(room,platform,payload,*args)
+
+    env = dict(__name__='__main__', __file__=str(main), _retry=retry, _studio=observe, _studio_status=status, _space_paused=space_paused)
     try:
         exec(code, env)
     finally:

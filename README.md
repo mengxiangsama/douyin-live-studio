@@ -14,6 +14,18 @@ python3 main.py
 
 终端延用原监控界面。录制中按主播统计，等待转码、剪辑中、待审核及失败按场次统计。查看输出位置和复核原因用 `./studio jobs`。修好配置后用 `./studio retry 任务ID` 重排失败任务。剪辑日志在 `~/Library/Application Support/DouyinLiveStudio/editor.log`。
 
+### 断流重连与排查
+
+抖音 TS 录制进程退出后，工作台立即重新查询直播状态和流地址。连续失败时，后续等待依次为 1、2、4、8、15、30 秒，最多 30 秒。成功录到至少 30 秒后重置退避。连续 30 秒无媒体时间进展时，先结束卡住的 FFmpeg，再重查。正常分段不会启动第二个进程。重连保留已有片段，只有明确下播才进入剪辑队列。磁盘保护、移除主播和停止监控均优先于重连。断流期间缺失的画面无法补录。
+
+本机日志位于 `~/Library/Application Support/DouyinLiveStudio/recording.log`，每个文件约 1 MiB，最多保留 4 个备份。记录时间、房间哈希前 12 位、进程号、媒体时长、退出码、分类错误与重试等待时间。日志不复制原始 FFmpeg 输出、命令行或直播地址。查看实时诊断可执行
+
+```bash
+tail -F "$HOME/Library/Application Support/DouyinLiveStudio/recording.log"
+```
+
+`diagnostic` 表示 FFmpeg 报告的错误类别，`exit` 表示进程结束，`retry` 表示重新查询，`receiving` 表示收到媒体进度，`offline` 表示确认下播。无法识别的错误记为 `unknown`，正常退出码也需要查询房间状态。
+
 ## 安装和本地配置
 
 这台 Mac 复用同级目录的现有安装。新机器需要 Chrome、Python 3.12 或 3.13、uv、Git、ffmpeg、Node.js、whisper-cli 和已安装的 ffmpeg-skill。建议运行下方脚本安装中文模型。示例路径按实际调整，可以在本机 shell 配置中导出，切勿提交配置。
