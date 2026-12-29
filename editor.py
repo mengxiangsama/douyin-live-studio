@@ -13,6 +13,10 @@ from pathlib import Path
 from common import HOME, ROOT, SKILL, read, write, identity
 
 
+class StreamMismatch(RuntimeError):
+    """Remux changed the relationship between audio and video."""
+
+
 def tool(name, *args, writing=False, env=None):
     cmd = [sys.executable, str(SKILL/(name+'.py')), *map(str,args), '--json']
     for dry in ([True,False] if writing else [False]):
@@ -23,11 +27,17 @@ def tool(name, *args, writing=False, env=None):
         except ValueError:
             raise RuntimeError(name + ' 未返回 JSON ' + run.stderr[-240:])
         if run.returncode or (writing and not dry and not doc.get('verified')):
-            raise RuntimeError(name + ' ' + str(doc.get('error',doc.get('verification')))[:400])
+            failed = [v for v in doc.get('verification') or []
+                      if isinstance(v,dict) and v.get('ok') is False]
+            detail = doc.get('error') or failed or doc.get('verification')
+            if name=='export' and not doc.get('error') and failed and all(
+                    v.get('step')=='stream_lengths' for v in failed):
+                raise StreamMismatch('音视频结束时间不一致 '+str(failed[0].get('ends')))
+            raise RuntimeError(name+' '+str(detail)[:400])
     return doc
 
 
-def render(src, dest, span=None, subtitles=True, corrected=None, original=None):
+def render(src, dest, span=None, subtitles=True, corrected=None, original=None, recovered=None):
     src = Path(src).resolve()
     auto = dest is None
     folder = (original or src).parent/'切片' if auto else Path(dest).resolve().parent
@@ -45,7 +55,7 @@ def render(src, dest, span=None, subtitles=True, corrected=None, original=None):
             rows,length = transcribe(src,tmp,tool)
             windows = timeline(src,probe,length)
             if not windows:
-                return {'skipped':'音画时间差无法可靠校准，待复核'}
+                return {'skipped':'音画时间差无法可靠校准，待复核','timeline_error':True}
             if not any(b-a>=30 for a,b,_ in windows):
                 return {'skipped':'断流后没有连续 30 秒素材，待复核'}
             plan = choose(rows,acoustic_peaks(tmp/'speech.wav'),windows)
@@ -108,6 +118,8 @@ def render(src, dest, span=None, subtitles=True, corrected=None, original=None):
                     uncertain=sum(r['confidence']<.78 for r in rows),
                     review_ranges=[[round(r['a']-start,2),round(r['b']-start,2)]
                                    for r in rows if r['confidence']<.78] if span is None else [])
+        if recovered:
+            result.update(recovered=recovered,start=start+recovered[0],end=end+recovered[0])
         if auto:
             result['checked_title'] = None if title.endswith(('待复核','待校对')) else title
         write(dest.with_suffix('.json'),result)
@@ -144,10 +156,59 @@ def render_segment(src, signature):
         return render(src,None)
     with tempfile.TemporaryDirectory(prefix='.studio-remux-',dir=src.parent) as tmp:
         temp = Path(tmp)/'segment.mp4'
-        tool('export',src,'--preset','copy','-o',temp,writing=True)
+        try:
+            tool('export',src,'--preset','copy','-o',temp,writing=True)
+            if identity(src)!=signature:
+                raise RuntimeError('TS 仍在变化，保留原片')
+            item=render(temp,None,original=src)
+            if not item.get('timeline_error'):
+                return item
+            problem=item['skipped']
+        except StreamMismatch as exc:
+            problem=str(exc)
+        temp.unlink(missing_ok=True)
+        return recover_segment(src,signature,Path(tmp),problem)
+
+
+def recover_segment(src,signature,tmp,problem):
+    from recovery import safe_spans
+    print(src.name,problem,'尝试连续区间',flush=True)
+    failures=[]
+    no_hook=False
+    for i,(left,right) in enumerate(safe_spans(src)[:3]):
+        safe = tmp/f'safe-{i}.mp4'
         if identity(src)!=signature:
-            raise RuntimeError('TS 仍在变化，保留原片')
-        return render(temp,None,original=src)
+            raise RuntimeError('原片已经变化')
+        try:
+            # Accurate seek decodes up to ten seconds before the requested
+            # start. If that crosses damaged packets, move inside this span.
+            for attempt in range(2):
+                try:
+                    tool('cut',src,'--start',left,'--end',right,'--accurate',
+                         '--preset','veryfast','-o',safe,writing=True)
+                    break
+                except RuntimeError as err:
+                    if attempt or right-left<42 or 'decodable' not in str(err):
+                        raise
+                    safe.unlink(missing_ok=True)
+                    left=round(left+10,3)
+            if identity(src)!=signature:
+                raise RuntimeError('原片已经变化')
+            item=render(safe,None,original=src,recovered=[left,right])
+            if not item.get('skipped'):
+                return item
+            failures.append(item['skipped'])
+            if item['skipped'].startswith('没有找到可靠的对白反应'):
+                no_hook=True
+        except (RuntimeError,ValueError,subprocess.SubprocessError) as err:
+            if 'No space left' in str(err) or not enough_space(src):
+                raise
+            failures.append(str(err)[:120])
+        finally:
+            safe.unlink(missing_ok=True)
+    if no_hook and all(reason.startswith('没有找到可靠的对白反应') for reason in failures):
+        return dict(skipped='连续区间未找到可靠的对白反应，保留原片',recovery_reason=problem)
+    raise RuntimeError(f'{problem}，连续区间未出片：{failures or "无可用区间"}')
 
 
 def process(job, data):
@@ -183,18 +244,21 @@ def process(job, data):
         if raw in data['results']:
             continue
         src = Path(raw)
-        if identity(src)!=signature:
-            raise RuntimeError('录像仍在变化，请待转码完成重试')
-        # Recover a finished output if the process stopped before saving the job.
-        for sidecar in (src.parent/'切片').glob('*.json'):
-            item = read(sidecar)
-            video = sidecar.with_suffix('.mp4')
-            if item.get('source')==str(src) and video.exists() and item.get('identity')==identity(video):
-                data['results'][raw]=item
-                break
-        else:
-            if src.suffix=='.ts':
-                if not enough_space(src):
+        try:
+            if src.is_symlink() or identity(src)!=signature:
+                raise RuntimeError('录像仍在变化，请待转码完成重试')
+            for sidecar in (src.parent/'切片').glob('*.json'):
+                try:
+                    item = read(sidecar)
+                except (OSError,ValueError):
+                    continue
+                video = sidecar.with_suffix('.mp4')
+                if (isinstance(item,dict) and item.get('source')==raw and item.get('file')==str(video)
+                        and video.is_file() and not video.is_symlink() and item.get('identity')==identity(video)):
+                    data['results'][raw]=item
+                    break
+            else:
+                if src.suffix=='.ts' and not enough_space(src):
                     if data['status']!='space':
                         data.update(status='space')
                         write(job,data)
@@ -202,16 +266,18 @@ def process(job, data):
                 if data['status']=='space':
                     data.update(status='editing')
                     write(job,data)
-            try:
                 data['results'][raw]=render_segment(src,signature)
-            except (OSError,RuntimeError) as exc:
-                if src.suffix!='.ts' or (enough_space(src) and 'No space left' not in str(exc)
-                                         and getattr(exc,'errno',None)!=28):
-                    raise
+        except Exception as exc:
+            if src.suffix=='.ts' and (getattr(exc,'errno',None)==28 or 'No space left' in str(exc)
+                                      or (src.is_file() and not enough_space(src))):
                 data.update(status='space')
                 write(job,data)
                 return
+            message = f'{type(exc).__name__}: {str(exc)[:450]}'
+            data['results'][raw]=dict(source=raw,skipped='分段失败，保留原片',failure=message)
+            print('分段失败',src.name,message,flush=True)
         write(job,data)
+    data.pop('error',None)
     data.update(status='review')
     write(job,data)
 

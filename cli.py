@@ -7,6 +7,18 @@ from pathlib import Path
 from common import HOME, SOCKET, read, write
 
 
+def prepare_retry(data):
+    # Never re-render finished, published or deliberately cancelled clips.
+    failed = [raw for raw,item in data.get('results',{}).items() if item.get('failure')]
+    if data['status']!='error' and not (failed and data['status'] in ('review','cleaned')):
+        return False
+    for raw in failed:
+        del data['results'][raw]
+    data.update(status='editing' if 'results' in data else 'waiting')
+    data.pop('error',None)
+    return True
+
+
 def request(payload):
     with socket.socket(socket.AF_UNIX) as client:
         try:
@@ -71,9 +83,7 @@ def main():
     elif a.action in ('jobs','retry'):
         for f in (HOME/'queue').glob('*.json'):
             data = read(f)
-            if a.action=='retry' and a.id == f.stem and data['status']=='error':
-                data.update(status='editing' if 'results' in data else 'waiting')
-                data.pop('error',None)
+            if a.action=='retry' and a.id == f.stem and prepare_retry(data):
                 write(f,data)
                 print('重新排队',f.stem)
                 return
